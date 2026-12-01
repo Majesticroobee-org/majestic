@@ -127,6 +127,8 @@ function Dashboard({ ctx }) {
   // withdrawn yields no card, and must drop out rather than render an empty one.
   const wishlistCards = ctx.wishlist.map((id) => ctx.products.find((p) => p.id === id)).filter(Boolean).map(ctx.card).filter(Boolean);
   const saveProfile = async () => { await ctx.updateProfile(profile); setSavedMsg("Saved."); setTimeout(() => setSavedMsg(""), 2000); };
+  // The gift's qualifying spend, when the house has set one (Admin → Rewards).
+  const perkMin = parseInt(((ctx.D && ctx.D.settings) || {}).signupPerkMinSpend, 10) || 0;
   const statusTone = (s) => ({ "In transit": "neutral", "Ready for pickup": "gold", Delivered: "success", Collected: "success" }[s] || "neutral");
   return (
     <main style={{ maxWidth: 1100, margin: "0 auto", padding: `clamp(28px, 4vw, 48px) ${PAD}` }}>
@@ -169,7 +171,7 @@ function Dashboard({ ctx }) {
               <div style={{ fontSize: 13.5, lineHeight: 1.55, color: "var(--text-body)" }}>
                 {custData.perk.used
                   ? <>Your {custData.perk.perk} came with order <strong style={{ fontWeight: 600 }}>{custData.perk.orderNo}</strong>.</>
-                  : <><strong style={{ fontWeight: 600 }}>{custData.perk.perk.charAt(0).toUpperCase() + custData.perk.perk.slice(1)}</strong> will be added to your next order automatically.</>}
+                  : <><strong style={{ fontWeight: 600 }}>{custData.perk.perk.charAt(0).toUpperCase() + custData.perk.perk.slice(1)}</strong> will be added to your next order{perkMin > 0 ? <> of {ctx.fmt ? ctx.fmt(perkMin) : `₦${perkMin.toLocaleString("en-US")}`} or more</> : null} automatically.</>}
               </div>
             </div>
           )}

@@ -7,7 +7,7 @@ import { loadHomeBlocks, resolveHomeBlocks } from "./home.js";
 import { ingest, queueIngest, stitchVisitor } from "./insights.js";
 import { loadAffinity } from "./affinity.js";
 import { loadRatings } from "./reviews.js";
-import { joinList, perkFor, applySignupPerk, releaseSignupPerk } from "./signup.js";
+import { joinList, perkFor, perkMinSpend, applySignupPerk, releaseSignupPerk } from "./signup.js";
 import { planFulfilment } from "./fulfilment.js";
 import { loadDeliveryAreas } from "./delivery.js";
 import { localRate, pickArea } from "../src/lib/delivery.js";
@@ -887,7 +887,10 @@ shop.post("/orders", async (c) => {
   }
 
   // A sign-up gift waiting for this buyer rides on this order (worker/signup.js).
-  const gift = await applySignupPerk(db, { no, email: customer.email, phone: customer.phone });
+  const gift = await applySignupPerk(db, {
+    no, email: customer.email, phone: customer.phone,
+    spend: subtotal - discount, minSpend: perkMinSpend(settings),
+  });
 
   // An order is an identification too: a guest who has never signed in still
   // just told the shop who they are. Their earlier visits are attached to that

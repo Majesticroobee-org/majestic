@@ -1126,7 +1126,7 @@ const SUPER_ONLY_SETTINGS = new Set([
   "crossCityShipNGN", "crossCityEta", "freeShipAbujaOver", "freeShipCity",
   "ga4Id", "metaPixelId", "tiktokPixelId", "googleAdsId", "googleAdsPurchaseLabel", "clarityId", "gscVerification",
   "insightsOn", "insightsRetainDays", "nudgeCode",
-  "signupPerk", "signupPerkOn",
+  "signupPerk", "signupPerkOn", "signupPerkMinSpend",
   "rewardsOn", "rewardEarnKind", "rewardEarnValue", "rewardEarnMinSpend", "rewardEarnScope", "rewardEarnExpiryDays", "rewardCodePrefix",
   "consultCalendlyUrl",
   "erpVendor", "erpOn", "erpBaseUrl", "erpAuthStyle", "erpPageStyle", "erpPaths", "erpFields", "erpEnvelopeKey", "erpCursorKey",
@@ -1189,7 +1189,7 @@ admin.put("/settings", async (c) => {
     // written reviews wait for approval, and when buyers are asked.
     "reviewsOn", "reviewsModerate", "reviewRequestDays", "reviewFallbackDays", "reviewMaxAgeDays",
     // The sign-up pop-up's gift — what it is called, and whether it is offered.
-    "signupPerk", "signupPerkOn",
+    "signupPerk", "signupPerkOn", "signupPerkMinSpend",
     // The ERP link. The credentials are Worker secrets and are not here; these
     // are the settings that say which ERP, where it is, how to read it, and
     // how brave the connector is allowed to be. Which ERP is a *setting*

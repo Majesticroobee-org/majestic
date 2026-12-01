@@ -970,7 +970,7 @@ export function MobileCheckout({ ctx }) {
   const arrival = arrivalLine(ctx);
   const payDefs = [
     { id: "card", label: "Card, transfer or USSD", note: "Pay securely with Squad" },
-    { id: "transfer", label: "Bank transfer", note: "Held for 2 hours" },
+    { id: "transfer", label: "Bank transfer", note: "Held for 48 hours" },
     { id: "whatsapp", label: "Order on WhatsApp", note: "Confirm your order with us in chat" },
   ].filter((p) => ctx.payMethods[p.id]);
   const shipEst = cc.freeShip && cc.freeShip.remaining === 0 ? "Free" : !L ? "" : cc.shipPending ? `From ${ctx.fmt(cc.shipFrom)}` : cc.ship === 0 ? "Free" : ctx.fmt(cc.ship);
@@ -985,7 +985,7 @@ export function MobileCheckout({ ctx }) {
     : ctx.reconfirm ? `Confirm and pay ${totalLabel}`
       : co.pay === "whatsapp" ? `Send Order on WhatsApp · ${totalLabel}`
         : co.pay === "transfer" ? `Place Order · ${totalLabel}` : `Pay Securely · ${totalLabel}`;
-  const payNote = co.pay === "card" ? "Secured by Squad" : co.pay === "transfer" ? "We hold your order for 2 hours" : "We'll confirm it with you in chat";
+  const payNote = co.pay === "card" ? "Secured by Squad" : co.pay === "transfer" ? "We hold your order for 48 hours" : "We'll confirm it with you in chat";
   const shipValue = cc.shipPending ? "Choose area" : ctx.planning && !plan ? "—" : cc.ship === 0 ? "Free" : ctx.fmt(cc.ship);
   const box = { ...card16, padding: "16px 14px", display: "flex", flexDirection: "column", gap: 10 };
   const secTitle = { fontFamily: "var(--font-display)", fontSize: 17, color: "var(--text-strong)" };

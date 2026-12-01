@@ -182,5 +182,31 @@ const hits = [];
 for (let i = 0; i < 3; i++) hits.push((await limited.request("http://x/api/orders", { method: "POST" }, lenv)).status);
 check("past the limit, a clear 429", hits, [200, 200, 429]);
 
+console.log("\nThe sign-up gift's minimum spend");
+{
+  const cur = JSON.parse(row("SELECT value FROM settings WHERE key='site'").value);
+  run("UPDATE settings SET value=? WHERE key='site'", JSON.stringify({ ...cur, signupPerkOn: true }));
+  await call("/admin/settings", { method: "PUT", body: { settings: { signupPerkMinSpend: 25000 } }, token: superT });
+  check("an owner sets it", JSON.parse(row("SELECT value FROM settings WHERE key='site'").value).signupPerkMinSpend, 25000);
+  await call("/admin/settings", { method: "PUT", body: { settings: { signupPerkMinSpend: 0 } }, token: lagosT });
+  check("a store manager can't", JSON.parse(row("SELECT value FROM settings WHERE key='site'").value).signupPerkMinSpend, 25000);
+  check("shoppers can read it, to be told", (await call("/store")).body.settings.signupPerkMinSpend, 25000);
+  await call("/leads", { method: "POST", body: { source: "popup", name: "Gift Seeker", email: "gift@example.com", phone: "08059990001", marketingOptIn: false } });
+  run("UPDATE stock SET qty = 10 WHERE variant_id=? AND location_id='lagos'", v.id);
+  const small = await order({ email: "gift@example.com", items: [{ productId: v.product_id, variantId: v.id, qty: 1 }] });
+  check("a ₦10,000 order doesn't carry the gift", [small.status, small.body.order.gift || ""], [200, ""]);
+  check("…and the gift isn't used up", row("SELECT perk_order_no FROM leads WHERE email='gift@example.com'").perk_order_no, null);
+  const big = await order({ email: "gift@example.com", items: [{ productId: v.product_id, variantId: v.id, qty: 3 }] });
+  check("a ₦30,000 order does", /Sign-up gift/.test(big.body.order.gift || ""), true);
+  const src = readFileSync("src/storefront/signup-offer.jsx", "utf8") + readFileSync("src/storefront/account.jsx", "utf8");
+  check("the pop-up and the account page say what the minimum is", (src.match(/signupPerkMinSpend/g) || []).length >= 2, true);
+}
+
+console.log("\nCheckout wording matches the hold");
+{
+  const src = readFileSync("src/storefront/pages.jsx", "utf8") + readFileSync("src/storefront/mobile-pages.jsx", "utf8");
+  check("transfers say 48 hours, as the sweep does", [/2 hours/.test(src), (src.match(/48 hours/g) || []).length], [false, 3]);
+}
+
 console.log(failures ? `\n${failures} hardening check(s) failed.` : "\nAll launch-hardening checks pass.");
 process.exit(failures ? 1 : 0);

@@ -1185,7 +1185,7 @@ export function CheckoutPage({ ctx }) {
   // it is a dead end at the last step.
   const payDefs = [
     { id: "card", label: "Card, transfer or USSD", note: "Pay securely with Squad" },
-    { id: "transfer", label: "Bank transfer", note: "Held for 2 hours" },
+    { id: "transfer", label: "Bank transfer", note: "Held for 48 hours" },
     { id: "whatsapp", label: "WhatsApp", note: "Finish with us in chat" },
   ].filter((p) => ctx.payMethods[p.id]);
 

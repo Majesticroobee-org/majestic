@@ -62,10 +62,10 @@ export const HOLD_MINUTES = 45;
 export const CURRENCY = "NGN";
 
 // How long a bank-transfer or WhatsApp order holds its stock before the sweep
-// puts it back, if nobody has confirmed the money or moved the order on. The
-// checkout promises two hours; this is deliberately far longer, so an order
-// whose money landed overnight is never cancelled before staff are in. Any
-// status change in the admin (Packed, Ready, …) takes the order off the clock.
+// puts it back, if nobody has confirmed the money or moved the order on — the
+// "held for 48 hours" the checkout promises. Long enough that an order whose
+// money landed overnight is never cancelled before staff are in. Any status
+// change in the admin (Packed, Ready, …) takes the order off the clock.
 export const TRANSFER_HOLD_HOURS = 48;
 
 export function cardEnabled(env) {
