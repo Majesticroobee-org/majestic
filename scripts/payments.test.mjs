@@ -294,9 +294,45 @@ check("field errors are spelled out", squadRefusal(400, { title: "One or more va
 }
 
 {
-  globalThis.fetch = async () => new Response(JSON.stringify({ status: 400, success: false, message: "Invalid transaction reference", data: {} }), { status: 400 });
+  // A stand-in Squad: verify answers "invalid reference" to a good key; what
+  // initiate says depends on the case.
+  const squadWith = (initiate) => async (url, init) => {
+    if (String(url).includes("/transaction/verify/")) return new Response(JSON.stringify({ status: 400, success: false, message: "Invalid transaction reference", data: {} }), { status: 400 });
+    return initiate(JSON.parse(init.body));
+  };
+  const opened = () => new Response(JSON.stringify({ status: 200, success: true, data: { checkout_url: "https://pay.squadco.com/T" } }), { headers: { "content-type": "application/json" } });
+  const unauthorised = () => new Response(JSON.stringify({ status: 400, success: false, message: "Merchant is unauthorized to initiate this transaction", data: {} }), { status: 400 });
+
+  globalThis.fetch = squadWith(() => opened());
   const ok = await testSquad({ SQUAD_SECRET_KEY: "sk_good" });
-  check("Test connection: a key Squad accepts", [ok.ok, ok.mode], [true, "live"]);
+  check("Test connection: a key Squad accepts, and a checkout opens", [ok.ok, ok.mode, /test checkout opened/.test(ok.message)], [true, "live", true]);
+
+  globalThis.fetch = squadWith((b) => (b.payment_channels ? unauthorised() : opened()));
+  const fields = await testSquad({ SQUAD_SECRET_KEY: "sk_good" });
+  check("Test connection: when only the optional fields are refused, it says so", [fields.ok, /minimal request/.test(fields.message)], [true, true]);
+
+  globalThis.fetch = squadWith(() => unauthorised());
+  const acct = await testSquad({ SQUAD_SECRET_KEY: "sk_good" });
+  check("Test connection: an account Squad hasn't cleared is named as the problem", [acct.ok, /hasn't cleared this merchant account/.test(acct.message)], [false, true]);
+
+  {
+    // A real checkout: the full request is refused, the minimal one opens.
+    const sent = [];
+    globalThis.fetch = squadWith((b) => { sent.push(b); return b.payment_channels ? unauthorised() : opened(); });
+    const db = fakeDb({ orders: [ORDER] });
+    const r = await initializePayment({ DB: db, SQUAD_SECRET_KEY: "sk_good" }, { no: "MR-3", total: 100, email: "a@b.co" }, "https://shop.example");
+    check("a checkout refused for its optional fields retries with the minimal request and opens", [r.url, sent.length, !!sent[1] && !("payment_channels" in sent[1])], ["https://pay.squadco.com/T", 2, true]);
+    check("…with a fresh reference", sent[0].transaction_ref !== sent[1].transaction_ref, true);
+  }
+  {
+    const sent = [];
+    globalThis.fetch = squadWith((b) => { sent.push(b); return unauthorised(); });
+    const db = fakeDb({ orders: [ORDER] });
+    const r = await initializePayment({ DB: db, SQUAD_SECRET_KEY: "sk_good" }, { no: "MR-4", total: 100, email: "a@b.co" }, "https://shop.example");
+    const logged = db.log.filter((l) => /INSERT INTO payments/.test(l.sql)).map((l) => l.args[7]).join(" ");
+    check("an account Squad refuses outright: one retry, then a clear note for the admin", [!!r.error, sent.length, /contact Squad support/.test(logged)], [true, 2, true]);
+  }
+
   globalThis.fetch = async () => new Response(JSON.stringify({ success: false, message: "Authentication failed", data: {} }), { status: 403 });
   const bad = await testSquad({ SQUAD_SECRET_KEY: "sk_bad" });
   check("Test connection: a key it refuses, with the reason", [bad.ok, /Authentication failed/.test(bad.message)], [false, true]);

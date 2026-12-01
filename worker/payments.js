@@ -147,11 +147,29 @@ async function squad(env, path, init) {
   }
 }
 
+const isUnauthorised = (body) => /unauthori[sz]ed/i.test(String((body && (body.message || body.title)) || ""));
+
+// POST /transaction/initiate. `minimal` sends only what Squad's docs mark as
+// required, plus the reference and the return address.
+function openCheckout(env, { email, amount, reference, callback, customerName = "", orderNo = "", minimal = false }) {
+  const payload = { email, amount, currency: CURRENCY, initiate_type: "inline", transaction_ref: reference, callback_url: callback };
+  if (!minimal) {
+    if (customerName) payload.customer_name = customerName;
+    payload.payment_channels = ["card", "bank", "ussd", "transfer"];
+    if (orderNo) payload.metadata = { order_no: orderNo };
+    // The shop absorbs the gateway fee; the shopper pays the price they saw.
+    payload.pass_charge = false;
+  }
+  return squad(env, "/transaction/initiate", { method: "POST", body: JSON.stringify(payload) });
+}
+
 /** Squad's refusal as one readable line: status, message, field errors, and what it usually means. */
 export function squadRefusal(status, body) {
   const errs = body && body.errors ? Object.entries(body.errors).map(([k, v]) => `${k}: ${[].concat(v).join(" ")}`).join("; ") : "";
   const msg = [body && (body.message || body.title), errs].filter(Boolean).join(" — ");
-  const hint = status === 401 || status === 403
+  const hint = isUnauthorised(body) && status !== 401 && status !== 403
+    ? " → Squad accepted the key but hasn't cleared this merchant account to take payments. This is set on Squad's side (account activation / go-live review) — contact Squad support."
+    : status === 401 || status === 403
     ? " → the Squad secret key is wrong, or is for the other environment (live keys start sk_, sandbox keys sandbox_sk_)."
     : status === 0 ? "" : status >= 500 ? " → Squad is having trouble; try again shortly." : "";
   return `Squad ${status || "network"}: ${msg || "no reason given"}${hint}`.slice(0, 300);
@@ -174,13 +192,26 @@ export async function testSquad(env) {
   }
   const { status, body } = await squad(env, `/transaction/verify/MRCONNECTIONTEST${Date.now()}`);
   const authOk = status && status !== 401 && status !== 403 && status < 500;
+  if (!authOk) return { ok: false, mode, status, message: squadRefusal(status, body) };
+  const env_ = mode === "live" ? "live — real cards are charged" : "sandbox — test cards only";
+  const tidy = cleaned ? " Note: the saved key had extra spaces, quotes or a line break around it; they are being ignored, but it's worth re-saving it cleanly." : "";
+
+  // The key is accepted. Now open a real ₦100 checkout — the step shoppers
+  // take — once in full and, if refused, once with only Squad's required
+  // fields. Nothing is charged: a checkout nobody pays simply lapses.
+  const ref = () => `MRTEST${Date.now().toString(36)}${[...crypto.getRandomValues(new Uint8Array(3))].map((b) => b.toString(16).padStart(2, "0")).join("")}`.toUpperCase();
+  const probe = { email: "checkout-test@majesticroobee.shop", amount: 10000, callback: "https://majesticroobee.shop/" };
+  const full = await openCheckout(env, { ...probe, reference: ref(), orderNo: "TEST", customerName: "Checkout test" });
+  if (full.ok && full.body && full.body.data && full.body.data.checkout_url) {
+    return { ok: true, mode, status: full.status, message: `Connected to Squad (${env_}), and a test checkout opened. Card payments should work.${tidy}` };
+  }
+  const bare = await openCheckout(env, { ...probe, reference: ref(), minimal: true });
+  if (bare.ok && bare.body && bare.body.data && bare.body.data.checkout_url) {
+    return { ok: true, mode, status: bare.status, message: `Connected to Squad (${env_}). A test checkout opened with Squad's minimal request, but not the full one (${squadRefusal(full.status, full.body)}). Checkouts use the minimal request automatically, so card payments should work.${tidy}` };
+  }
   return {
-    ok: !!authOk,
-    mode,
-    status,
-    message: authOk
-      ? `Connected to Squad (${mode === "live" ? "live — real cards are charged" : "sandbox — test cards only"}).${cleaned ? " Note: the saved key had extra spaces, quotes or a line break around it; they are being ignored, but it's worth re-saving it cleanly." : ""}`
-      : squadRefusal(status, body),
+    ok: false, mode, status: bare.status,
+    message: `The key is accepted, but Squad won't open a checkout for this account: ${squadRefusal(bare.status, bare.body)}`,
   };
 }
 
@@ -348,28 +379,29 @@ export async function markPaidManually(env, order, by) {
 export async function initializePayment(env, order, origin) {
   const db = env.DB;
   const amount = toKobo(order.total);
-  const reference = newReference(order.no);
+  let reference = newReference(order.no);
   const email = (order.email || "").trim();
   if (!email) return { error: "An email address is needed to pay by card." };
 
-  const { ok, status, body } = await squad(env, "/transaction/initiate", {
-    method: "POST",
-    body: JSON.stringify({
-      email,
-      amount,
-      currency: CURRENCY,
-      initiate_type: "inline",
-      transaction_ref: reference,
-      customer_name: String(order.customer || "").slice(0, 100) || undefined,
-      // Our own parameter, so the return page knows which order to ask about
-      // whatever Squad appends after it.
-      callback_url: `${origin}/?sqorder=${encodeURIComponent(order.no)}`,
-      payment_channels: ["card", "bank", "ussd", "transfer"],
-      metadata: { order_no: order.no },
-      // The shop absorbs the gateway fee; the shopper pays the price they saw.
-      pass_charge: false,
-    }),
+  const callback = `${origin}/?sqorder=${encodeURIComponent(order.no)}`;
+  let { ok, status, body } = await openCheckout(env, {
+    email, amount, reference, callback,
+    customerName: String(order.customer || "").slice(0, 100), orderNo: order.no,
   });
+  // "Merchant is unauthorized to initiate this transaction" can be Squad
+  // refusing one of the optional fields (a payment channel the account isn't
+  // enabled for, the fee setting) rather than the account itself. One retry
+  // with only the fields Squad requires settles which it is — and takes the
+  // payment if it was the fields.
+  if (!ok && isUnauthorised(body)) {
+    // A fresh reference: Squad may hold on to the refused one.
+    reference = newReference(order.no);
+    const bare = await openCheckout(env, { email, amount, reference, callback, minimal: true });
+    if (bare.ok && bare.body && bare.body.data && bare.body.data.checkout_url) {
+      await logPayment(db, order.no, { reference, amount, status: "initialized", source: "init", detail: "opened with Squad's minimal request (the full one was refused)" });
+    }
+    ({ ok, status, body } = bare);
+  }
 
   const url = ok && body && body.data ? body.data.checkout_url : null;
   if (!url) {
