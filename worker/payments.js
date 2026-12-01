@@ -40,12 +40,29 @@ const SANDBOX_API = "https://sandbox-api-d.squadco.com";
 // Local testing can point the gateway at `scripts/squad-stub.mjs`. This is read
 // from the Worker's own environment — never from a request — and is unset
 // everywhere except a developer's `.dev.vars`.
-export function squadMode(env) {
-  const key = String(env.SQUAD_SECRET_KEY || "");
-  if (!key) return "off";
-  return key.startsWith("sandbox_") ? "test" : "live";
+// The key as Squad expects it. A secret pasted into a dashboard easily picks
+// up a trailing line break, surrounding quotes or a "Bearer " prefix; a line
+// break in particular makes the request fail before it ever leaves the Worker,
+// which looks exactly like Squad being unreachable. So it is cleaned here, once.
+export function squadKey(env) {
+  return String(env.SQUAD_SECRET_KEY || "")
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replace(/^bearer\s+/i, "")
+    .trim();
 }
-const apiBase = (env) => env.SQUAD_API_BASE || (squadMode(env) === "test" ? SANDBOX_API : LIVE_API);
+
+// Squad's secret keys are `sk_…` (live) and `sandbox_sk_…` (sandbox) — its API
+// says so in its refusals. Anything else (a public `pk_` key, a key from
+// another provider) can't work, and the admin says so.
+export function squadMode(env) {
+  const key = squadKey(env);
+  if (!key) return "off";
+  if (key.startsWith("sandbox_sk_")) return "test";
+  if (key.startsWith("sk_")) return "live";
+  return "unknown";
+}
+const apiBase = (env) => env.SQUAD_API_BASE || (squadKey(env).startsWith("sandbox_") ? SANDBOX_API : LIVE_API);
 
 // What `orders.pay` says for a card order. Orders placed while the shop was on
 // Paystack keep that label, so both are "card" wherever it matters (stock
@@ -68,8 +85,12 @@ export const CURRENCY = "NGN";
 // change in the admin (Packed, Ready, …) takes the order off the clock.
 export const TRANSFER_HOLD_HOURS = 48;
 
+// Card is offered only with a key that can work. A key that isn't a Squad
+// secret key at all would only fail at the last step of checkout, so until it
+// is replaced shoppers see bank transfer and WhatsApp, and the admin says why.
 export function cardEnabled(env) {
-  return !!env.SQUAD_SECRET_KEY;
+  const mode = squadMode(env);
+  return mode === "live" || mode === "test";
 }
 
 export function toKobo(ngn) {
@@ -110,16 +131,57 @@ async function squad(env, path, init) {
     const res = await fetch(apiBase(env) + path, {
       ...init,
       headers: {
-        authorization: `Bearer ${env.SQUAD_SECRET_KEY}`,
+        authorization: `Bearer ${squadKey(env)}`,
         "content-type": "application/json",
+        accept: "application/json",
+        "user-agent": "MajesticRoobee-Shop/1.0 (+https://majesticroobee.shop)",
         ...(init && init.headers),
       },
     });
-    const body = await res.json().catch(() => null);
+    const text = await res.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch { body = { message: text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 160) }; }
     return { ok: res.ok, status: res.status, body };
   } catch (e) {
-    return { ok: false, status: 0, body: { message: `Couldn't reach Squad: ${String(e.message || e).slice(0, 80)}` } };
+    return { ok: false, status: 0, body: { message: `Couldn't reach Squad: ${String(e.message || e).slice(0, 120)}` } };
   }
+}
+
+/** Squad's refusal as one readable line: status, message, field errors, and what it usually means. */
+export function squadRefusal(status, body) {
+  const errs = body && body.errors ? Object.entries(body.errors).map(([k, v]) => `${k}: ${[].concat(v).join(" ")}`).join("; ") : "";
+  const msg = [body && (body.message || body.title), errs].filter(Boolean).join(" — ");
+  const hint = status === 401 || status === 403
+    ? " → the Squad secret key is wrong, or is for the other environment (live keys start sk_, sandbox keys sandbox_sk_)."
+    : status === 0 ? "" : status >= 500 ? " → Squad is having trouble; try again shortly." : "";
+  return `Squad ${status || "network"}: ${msg || "no reason given"}${hint}`.slice(0, 300);
+}
+
+/**
+ * Admin → Integrations → "Test connection". Asks Squad about a reference that
+ * can't exist: a key Squad accepts gets "invalid transaction reference" back,
+ * a key it doesn't gets refused — so the key is checked without an order, a
+ * charge or a customer anywhere near it.
+ */
+export async function testSquad(env) {
+  const mode = squadMode(env);
+  if (mode === "off") return { ok: false, mode, message: "No Squad secret key is set on the server (SQUAD_SECRET_KEY)." };
+  const raw = String(env.SQUAD_SECRET_KEY || "");
+  const cleaned = raw !== squadKey(env);
+  if (mode === "unknown") {
+    const k = squadKey(env);
+    return { ok: false, mode, message: `The key starts "${k.slice(0, 3)}…", which isn't a Squad secret key. Use the SECRET key from Squad → Profile → API & Webhook — live keys start sk_, sandbox keys start sandbox_sk_.` };
+  }
+  const { status, body } = await squad(env, `/transaction/verify/MRCONNECTIONTEST${Date.now()}`);
+  const authOk = status && status !== 401 && status !== 403 && status < 500;
+  return {
+    ok: !!authOk,
+    mode,
+    status,
+    message: authOk
+      ? `Connected to Squad (${mode === "live" ? "live — real cards are charged" : "sandbox — test cards only"}).${cleaned ? " Note: the saved key had extra spaces, quotes or a line break around it; they are being ignored, but it's worth re-saving it cleanly." : ""}`
+      : squadRefusal(status, body),
+  };
 }
 
 // Squad's verify answer, in the shape the settlement rule reads. Squad names
@@ -290,7 +352,7 @@ export async function initializePayment(env, order, origin) {
   const email = (order.email || "").trim();
   if (!email) return { error: "An email address is needed to pay by card." };
 
-  const { ok, body } = await squad(env, "/transaction/initiate", {
+  const { ok, status, body } = await squad(env, "/transaction/initiate", {
     method: "POST",
     body: JSON.stringify({
       email,
@@ -311,8 +373,11 @@ export async function initializePayment(env, order, origin) {
 
   const url = ok && body && body.data ? body.data.checkout_url : null;
   if (!url) {
-    const errs = body && body.errors ? Object.values(body.errors).flat().join(" ") : "";
-    const detail = (body && (body.message || body.title)) ? `${body.message || body.title} ${errs}`.trim() : "gateway did not return a checkout link";
+    // Squad's own words, with the status, go in the payment log the admin
+    // reads (Integrations → Payments) — "Authentication failed" and "Key must
+    // start with sk_" each say exactly what to fix.
+    const detail = squadRefusal(status, body);
+    console.error(`Squad initiate failed for ${order.no}: ${detail}`);
     await logPayment(db, order.no, { reference, amount, status: "failed", source: "init", detail });
     return { error: "We couldn't reach the payment gateway. Your order hasn't been charged." };
   }
@@ -392,7 +457,7 @@ export async function verifySignature(secret, raw, signature) {
 export async function handleWebhook(env, raw, signature) {
   if (!cardEnabled(env)) return { status: 400, text: "not configured" };
   if (raw.length > 64 * 1024) return { status: 413, text: "too large" };
-  if (!(await verifySignature(env.SQUAD_SECRET_KEY, raw, signature))) return { status: 401, text: "invalid signature" };
+  if (!(await verifySignature(squadKey(env), raw, signature))) return { status: 401, text: "invalid signature" };
 
   let event;
   try { event = JSON.parse(raw); } catch { return { status: 400, text: "bad payload" }; }

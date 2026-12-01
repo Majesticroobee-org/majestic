@@ -45,6 +45,15 @@ function Secret({ label, value, onDone }) {
 // whether a checkout takes play money or somebody's salary.
 function PaymentsPanel({ pay, origin, ctx, reload }) {
   const [sweeping, setSweeping] = useState(false);
+  // "Test connection": checks the Squad key against Squad without an order.
+  const [testing, setTesting] = useState(false);
+  const [test, setTest] = useState(null);
+  const runTest = async () => {
+    setTesting(true); setTest(null);
+    try { setTest(await api.post("/api/admin/payments/test", {}, ctx.token)); }
+    catch (e) { setTest({ ok: false, message: e.message }); }
+    finally { setTesting(false); }
+  };
   const sweep = async () => {
     setSweeping(true);
     try {
@@ -61,7 +70,7 @@ function PaymentsPanel({ pay, origin, ctx, reload }) {
     off: { label: "Not connected", tone: "bad", note: "Card payments are off." },
     test: { label: "Test mode", tone: "warn", note: "Cards are not charged." },
     live: { label: "Live", tone: "good", note: "" },
-    unknown: { label: "Check key", tone: "warn", note: "The payment key doesn\u2019t look right." },
+    unknown: { label: "Check key", tone: "bad", note: "The saved key isn\u2019t a Squad secret key \u2014 live keys start sk_, sandbox keys sandbox_sk_. Card payments will fail until it\u2019s replaced." },
   };
   const m = modes[pay ? pay.gateway.mode : "off"];
   const rowTone = (s) => ({ success: "good", initialized: "mute", failed: "bad", mismatch: "bad", expired: "warn" }[s] || "mute");
@@ -72,6 +81,12 @@ function PaymentsPanel({ pay, origin, ctx, reload }) {
         {pillOf(m.tone, m.label)}
       </div>
       {m.note && <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>{m.note}</div>}
+      <div style={{ marginTop: 12, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+        <Button variant="secondary" size="sm" disabled={testing} onClick={runTest}>{testing ? "Testing…" : "Test connection"}</Button>
+        {test && (
+          <span role="status" style={{ fontSize: 12.5, lineHeight: 1.5, color: test.ok ? "#3f6b45" : "#c0587a" }}>{test.message}</span>
+        )}
+      </div>
       {pay && pay.unpaidOrders > 0 && (
         <div style={{ marginTop: 12, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", fontSize: 12.5 }}>
           <span style={{ color: "var(--mr-gold-600)" }}>{pay.unpaidOrders} unpaid order{pay.unpaidOrders === 1 ? "" : "s"}</span>

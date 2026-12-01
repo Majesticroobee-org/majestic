@@ -6,7 +6,7 @@
 // order eventually gives its stock back — unless it turns out to have been paid
 // for after all.
 import {
-  markPaid, handleWebhook, verifySignature, releaseExpiredOrders, toKobo, squadMode, _internals,
+  markPaid, handleWebhook, verifySignature, releaseExpiredOrders, toKobo, squadMode, squadKey, squadRefusal, testSquad, initializePayment, cardEnabled, _internals,
 } from "../worker/payments.js";
 
 const { chargeSettles, sameDigest, newReference, normalizeCharge } = _internals;
@@ -260,6 +260,51 @@ check("no key, no card payments", squadMode({}), "off");
   check("with Squad unreachable, a lapsed order still expires", r, { expired: 1, rescued: 0 });
 }
 globalThis.fetch = realFetch;
+
+// ---- 6. A key pasted with junk around it still works; a wrong key says so --
+
+check("a trailing line break is ignored", squadKey({ SQUAD_SECRET_KEY: "sk_abc123\n" }), "sk_abc123");
+check("…so are quotes and a Bearer prefix", squadKey({ SQUAD_SECRET_KEY: ' "Bearer sk_abc123" ' }), "sk_abc123");
+check("a public key is flagged, not used", squadMode({ SQUAD_SECRET_KEY: "pk_live_abc" }), "unknown");
+check("…and card isn't offered at checkout with it", [cardEnabled({ SQUAD_SECRET_KEY: "pk_live_abc" }), cardEnabled({ SQUAD_SECRET_KEY: "sk_x" })], [false, true]);
+check("a sandbox key is the sandbox", squadMode({ SQUAD_SECRET_KEY: "sandbox_sk_abc" }), "test");
+check("a refusal reads as Squad's own words plus what to do",
+  squadRefusal(403, { message: "API key is empty or invalid. Key must start with sk_" }).startsWith("Squad 403: API key is empty or invalid. Key must start with sk_ → the Squad secret key is wrong"), true);
+check("field errors are spelled out", squadRefusal(400, { title: "One or more validation errors occurred.", errors: { email: ["The email field is required."] } }),
+  "Squad 400: One or more validation errors occurred. — email: The email field is required.");
+
+{
+  let sentAuth = "";
+  globalThis.fetch = async (url, init) => {
+    sentAuth = init.headers.authorization;
+    return new Response(JSON.stringify({ status: 200, success: true, data: { checkout_url: "https://pay.squadco.com/X", transaction_ref: "X" } }), { headers: { "content-type": "application/json" } });
+  };
+  const db = fakeDb({ orders: [ORDER] });
+  const r = await initializePayment({ DB: db, SQUAD_SECRET_KEY: "sk_live_key\r\n" }, { no: "MR-1", total: 100, email: "a@b.co" }, "https://shop.example");
+  check("a key saved with a line break still opens a checkout", [r.url, sentAuth], ["https://pay.squadco.com/X", "Bearer sk_live_key"]);
+}
+
+{
+  globalThis.fetch = async () => new Response(JSON.stringify({ success: false, message: "Authentication failed", data: {} }), { status: 403 });
+  const db = fakeDb({ orders: [ORDER] });
+  const r = await initializePayment({ DB: db, SQUAD_SECRET_KEY: "sk_wrong" }, { no: "MR-2", total: 100, email: "a@b.co" }, "https://shop.example");
+  const logged = db.log.find((l) => /INSERT INTO payments/.test(l.sql));
+  check("a refused checkout tells the shopper it wasn't charged", /hasn't been charged/.test(r.error), true);
+  check("…and logs Squad's reason for the admin", /Squad 403: Authentication failed/.test(logged.args[7]), true);
+}
+
+{
+  globalThis.fetch = async () => new Response(JSON.stringify({ status: 400, success: false, message: "Invalid transaction reference", data: {} }), { status: 400 });
+  const ok = await testSquad({ SQUAD_SECRET_KEY: "sk_good" });
+  check("Test connection: a key Squad accepts", [ok.ok, ok.mode], [true, "live"]);
+  globalThis.fetch = async () => new Response(JSON.stringify({ success: false, message: "Authentication failed", data: {} }), { status: 403 });
+  const bad = await testSquad({ SQUAD_SECRET_KEY: "sk_bad" });
+  check("Test connection: a key it refuses, with the reason", [bad.ok, /Authentication failed/.test(bad.message)], [false, true]);
+  const pk = await testSquad({ SQUAD_SECRET_KEY: "pk_live_x" });
+  check("Test connection: a public key is named as the problem", [pk.ok, /isn't a Squad secret key/.test(pk.message)], [false, true]);
+  check("Test connection: no key", (await testSquad({})).message.includes("No Squad secret key"), true);
+  globalThis.fetch = realFetch;
+}
 
 console.log(failures ? `\n${failures} payment case(s) failed.` : "\nAll payment cases pass.");
 process.exit(failures ? 1 : 0);
