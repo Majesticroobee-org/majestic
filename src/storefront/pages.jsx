@@ -12,6 +12,7 @@ import { fill, cardsFor, shelfCards, blockNav, blockCategories, HERO_PANEL, HERO
 import { useShopList, SHOP_TITLE, PRICE_BANDS } from "./shop-list.js";
 import { RatingLine } from "./stars.jsx";
 import { ProductReviews } from "./reviews.jsx";
+import { PayProgress, busyButton } from "./pay-progress.jsx";
 
 export { ProductCard };
 export { WishlistPage, LocationsPage, ReviewsPage, BlogPage, BlogPostPage, PostBody, FaqPage, ConsultationPage } from "./pages-content.jsx";
@@ -1144,7 +1145,7 @@ function PayButton({ ctx }) {
   // Until an area is picked the total has no delivery in it yet.
   const total = ctx.fmt(cc.total) + (cc.shipPending ? " + delivery" : "");
   const label = ctx.placing
-    ? "Working…"
+    ? <PayProgress method={co.pay} />
     : ctx.reconfirm
       ? "Confirm and pay " + total
       : co.pay === "whatsapp"
@@ -1154,7 +1155,8 @@ function PayButton({ ctx }) {
           : "Pay " + total;
   return (
     <div>
-      <Button variant="gold" size="lg" block disabled={ctx.placing || blocked} onClick={ctx.placeOrder}>{label}</Button>
+      <Button variant="gold" size="lg" block disabled={ctx.placing || blocked} onClick={ctx.placeOrder}
+        aria-busy={ctx.placing || undefined} className={ctx.placing ? "mr-pay-busy" : undefined} style={ctx.placing ? busyButton : undefined}>{label}</Button>
       {ctx.coErr && <div role="alert" style={{ fontSize: 12.5, color: "#c0587a", marginTop: 10, textAlign: "center", lineHeight: 1.5 }}>{ctx.coErr}</div>}
       {co.pay === "card" && (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontSize: 11.5, color: "var(--text-muted)", marginTop: 12 }}>
@@ -1328,7 +1330,10 @@ export function ConfirmPage({ ctx }) {
 
       {awaitingCard && (
         <div style={{ marginTop: 18 }}>
-          <Button variant="gold" size="lg" block onClick={() => ctx.payNow(p.no, ctx.co.email || ctx.co.phone)}>Pay now</Button>
+          <Button variant="gold" size="lg" block disabled={ctx.payingNo === p.no} onClick={() => ctx.payNow(p.no, ctx.co.email || ctx.co.phone)}
+            aria-busy={ctx.payingNo === p.no || undefined} className={ctx.payingNo === p.no ? "mr-pay-busy" : undefined} style={ctx.payingNo === p.no ? busyButton : undefined}>
+            {ctx.payingNo === p.no ? <PayProgress method="resume" /> : "Pay now"}
+          </Button>
         </div>
       )}
 
@@ -1419,7 +1424,10 @@ export function TrackPage({ ctx }) {
               — offer the way to finish it rather than leaving it stranded. */}
           {o.payable && (
             <div style={{ marginBottom: 22 }}>
-              <Button variant="gold" block onClick={() => ctx.payNow(o.no, track.contact)}>Pay {ctx.fmt(o.total)} now</Button>
+              <Button variant="gold" block disabled={ctx.payingNo === o.no} onClick={() => ctx.payNow(o.no, track.contact)}
+                aria-busy={ctx.payingNo === o.no || undefined} className={ctx.payingNo === o.no ? "mr-pay-busy" : undefined} style={ctx.payingNo === o.no ? busyButton : undefined}>
+                {ctx.payingNo === o.no ? <PayProgress method="resume" /> : `Pay ${ctx.fmt(o.total)} now`}
+              </Button>
             </div>
           )}
           <div style={{ display: "flex", flexDirection: "column" }}>

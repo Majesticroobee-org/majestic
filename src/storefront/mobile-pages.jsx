@@ -8,6 +8,7 @@
 //
 // The category index and the cart are pages in their own right here, because a
 // phone has no hover menu and no room for a drawer. Both work on a desktop too.
+import { PayProgress, busyButton } from "./pay-progress.jsx";
 import React, { useEffect, useRef, useState } from "react";
 import { ImageSlot, DealCard } from "../ds/components.jsx";
 import { catTree, countIn } from "../lib/categories.js";
@@ -981,7 +982,7 @@ export function MobileCheckout({ ctx }) {
   // Until an area is picked the total has no delivery in it yet — say so
   // rather than show a number that grows once they choose.
   const totalLabel = ctx.fmt(cc.total) + (cc.shipPending ? " + delivery" : "");
-  const payLabel = ctx.placing ? "Working…"
+  const payLabel = ctx.placing ? <PayProgress method={co.pay} />
     : ctx.reconfirm ? `Confirm and pay ${totalLabel}`
       : co.pay === "whatsapp" ? `Send Order on WhatsApp · ${totalLabel}`
         : co.pay === "transfer" ? `Place Order · ${totalLabel}` : `Pay Securely · ${totalLabel}`;
@@ -1128,7 +1129,8 @@ export function MobileCheckout({ ctx }) {
       <ActionBar>
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           {ctx.coErr && <div role="alert" style={{ fontSize: 12.5, lineHeight: 1.45, color: "#c0587a", textAlign: "center" }}>{ctx.coErr}</div>}
-          <BtnM variant="gold" size="lg" block disabled={ctx.placing || blocked} onClick={ctx.placeOrder}>{payLabel}</BtnM>
+          <BtnM variant="gold" size="lg" block disabled={ctx.placing || blocked} onClick={ctx.placeOrder}
+            aria-busy={ctx.placing || undefined} className={ctx.placing ? "mr-pay-busy" : undefined} style={ctx.placing ? busyButton : undefined}>{payLabel}</BtnM>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 5, fontSize: 11.5, color: "var(--text-muted)" }}>{I.lock(11, 2.2)}{payNote}</div>
         </div>
       </ActionBar>

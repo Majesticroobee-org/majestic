@@ -992,6 +992,10 @@ export default function App() {
       return setCoErr("Enter a valid email address for your receipt.");
     setCoErr("");
     setPlacing(true);
+    // Heading to Squad's checkout, the button stays busy until the page has
+    // actually gone — rather than flashing back to "Pay" for the second the
+    // browser takes to leave. (Coming back via the back button resets it.)
+    let leaving = false;
     try {
       const r = await api.post("/api/orders", {
         customer: { name: co.name, phone: co.phone, email: co.email, address: co.address },
@@ -1011,6 +1015,7 @@ export default function App() {
       });
       if (r.payUrl) {
         try { sessionStorage.setItem("mr-pending-order", JSON.stringify(r.order)); } catch {}
+        leaving = true;
         window.location.href = r.payUrl;
         return;
       }
@@ -1035,20 +1040,34 @@ export default function App() {
       if (e.data && e.data.needsConfirmation) setReconfirm(true);
       setCoErr(e.message);
     } finally {
-      setPlacing(false);
+      if (!leaving) setPlacing(false);
     }
   }, [co, cc.shipPending, city, cart, promoInfo, plan, reconfirm, settings.contactPhone, nav, consent]);
 
   // Finish paying for an order that was placed but never settled — from the
   // confirmation screen or from order tracking.
+  // Which order's "Pay now" is opening a checkout, so its button can show it.
+  const [payingNo, setPayingNo] = useState("");
   const payNow = useCallback(async (no, contact) => {
+    setPayingNo(no);
     try {
       const r = await api.post(`/api/orders/${encodeURIComponent(no)}/pay`, { contact });
+      // Left busy on purpose: the page is about to become Squad's checkout.
       if (r.payUrl) window.location.href = r.payUrl;
+      else setPayingNo("");
     } catch (e) {
+      setPayingNo("");
       setTrack((t) => ({ ...t, err: e.message }));
       setCoErr(e.message);
     }
+  }, []);
+  // Back from Squad's page with the browser's back button, the page comes out
+  // of the back-forward cache exactly as it was left — mid-"Connecting to
+  // Squad". Put the buttons back so the shopper can try again.
+  useEffect(() => {
+    const onShow = (e) => { if (e.persisted) { setPlacing(false); setPayingNo(""); } };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
   }, []);
 
   const doTrack = useCallback(async () => {
@@ -1155,7 +1174,7 @@ export default function App() {
     alsoViewed: D ? (D.alsoViewed || {}) : {},
     plan, planning, reconfirm, clearPromo, payNow,
     productId, prVariantId, setPrVariantId, prSku, setPrSku, prQty, setPrQty,
-    co, setCo, promoInfo, promoMsg, applyPromo, coErr, placing, placeOrder, placed,
+    co, setCo, promoInfo, promoMsg, applyPromo, coErr, placing, placeOrder, placed, payingNo,
     track, setTrack, doTrack,
     cf, setCf, contactSent, sendContact,
     chat, setChat, sendChat,
