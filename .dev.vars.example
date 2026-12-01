@@ -2,6 +2,11 @@
 ADMIN_PASSWORD=majestic-dev
 ADMIN_TOKEN_SECRET=dev-only-change-me
 
+# Owners who may sign in to the admin with a code emailed to them (as super
+# admin), comma-separated. Needs email (Resend, below) to be connected; staff
+# accounts get their own sign-in email in Admin → Team instead.
+# STAFF_EMAILS=owner@example.com, partner@example.com
+
 # Squad (squadco.com). The secret key is the only credential needed — the
 # integration uses the redirect flow, so the public key is never used and
 # nothing reaches the browser. Squad dashboard → Profile → API & Webhook.

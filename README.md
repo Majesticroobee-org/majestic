@@ -102,6 +102,64 @@ it). Once the domain is on the Cloudflare account:
    records it lists, in Cloudflare) and set `RESEND_FROM` to an address on it,
    e.g. `Majestic Roobee <hello@majesticroobee.shop>`.
 
+## Staff sign-in
+
+Three ways in, all to the same admin (`/admin`):
+
+1. **Emailed code (the default once email works).** The sign-in page asks for
+   a work email and sends a six-digit code to it. Who may use it:
+   - **Owners** — the addresses in the `STAFF_EMAILS` secret
+     (comma-separated). They sign in as super admin. Set it in GitHub →
+     *Settings → Secrets and variables → Actions* (the deploy pushes it), or
+     directly in Cloudflare → Workers & Pages → `majestic` → Settings →
+     Variables and Secrets.
+   - **Staff accounts** with an email set in *Admin → Team* (add it when
+     creating the account, or *Add email* on an existing one). They sign in as
+     themselves — their role and store — and still need their 2FA code if they
+     turned 2FA on.
+
+   Codes last 10 minutes, work once, die after 5 wrong guesses, and are
+   stored only as a keyed hash. The page answers identically for addresses
+   that aren't on the list, and requests are throttled per address and per IP.
+   The option only appears when Resend is connected (see **Email (Resend)**).
+2. **Username + password** — each staff account's own, issued from *Team*.
+3. **The master passphrase** (`ADMIN_PASSWORD` secret) — break-glass. Leave
+   the username empty. Cloudflare and GitHub never show a secret again once
+   set, so a forgotten one can't be looked up — set a new one: GitHub secret
+   `ADMIN_PASSWORD` then run *Actions → Deploy to Cloudflare*, or in
+   Cloudflare → `majestic` → Settings → Variables and Secrets → edit
+   `ADMIN_PASSWORD` (immediate).
+
+Switching an account off in *Team* ends its open sessions at once.
+
+## Capacity
+
+Built to carry thousands of shoppers at once on Cloudflare's edge:
+
+- **Workers scale out on their own; D1 (one SQLite database) is the ceiling**,
+  so the work is in keeping each shopper's database cost tiny.
+- The catalogue bootstrap, page heads, purchase proof and product reviews are
+  the same for everyone and come from a **30–60 s edge copy** per build
+  (`worker/edge-cache.js`). Stock and price are always re-checked live when an
+  order is placed, so a slightly old copy can never oversell. Needs the custom
+  domain (the Cache API does nothing on `workers.dev`).
+- **Analytics are coalesced** per Worker instance and written about once a
+  second (`queueIngest` in `worker/insights.js`), so database writes grow with
+  instances, not shoppers.
+- **Checkouts can't collide or oversell**: order numbers come from an atomic
+  counter, and a database trigger refuses any stock take below zero — the
+  order rolls back and the shopper is told it just sold out.
+- **Edge rate limits** (`worker/abuse.js`, `ratelimits` in `wrangler.jsonc`)
+  cap ordering, forms and lookups per IP — generously, because many mobile
+  users share an IP — at no database cost.
+- **Plan:** Workers **Paid** is required at this scale (the free plan stops at
+  100,000 requests a day).
+
+Measured locally (one Worker process, 200 concurrent simulated shoppers):
+~950 requests/s, p99 ~0.4 s, no errors — up from 164 requests/s and p99 4.2 s
+before this work. 40 simultaneous orders for 5 bottles: exactly 5 orders,
+stock 0, unique order numbers.
+
 ## Card payments — Squad
 
 Card, bank, USSD and transfer payments go through **Squad** (squadco.com, by
@@ -357,6 +415,17 @@ single link — "Pick up where you left off: https://…" — becomes a button.
 | `RESEND_API_KEY` | resend.com → **API Keys** → create one with *Sending access* (restrict it to your domain) |
 | `RESEND_FROM` | `Majestic Roobee <hello@majesticroobee.shop>` — the domain must be verified in resend.com → **Domains** (they give you the DNS records to add) |
 | `RESEND_REPLY_TO` | Optional — where customers' replies land, e.g. the customer-service inbox |
+
+**Verifying the domain.** Resend → Domains → `majesticroobee.shop` lists three
+DNS records: a TXT at `resend._domainkey` (DKIM), and an **MX** and a **TXT
+(SPF)** at `send`. All three go in Cloudflare → DNS as *DNS only* (grey cloud).
+Until Resend shows the domain as *Verified*, every send is refused. (On
+1 Dec 2026 the DKIM record was published but the two `send` records were not.)
+
+Email also carries staff sign-in codes and customers' "confirm your email"
+links, so without it those fall back to passwords and unconfirmed accounts.
+From outside, the admin sign-in page offering "Email me a sign-in code" is the
+sign that the key is set.
 
 Add them as GitHub Actions secrets and the next deploy pushes them to the
 Worker. Then **Admin → Integrations → Email (Resend) → Send test** proves it
