@@ -19,6 +19,7 @@
 // so, but with a 404 status and noindex, rather than a 200 that search engines
 // would file as a real, empty page.
 
+import { edgeCached } from "./edge-cache.js";
 import { pathToRoute } from "../src/storefront/router.js";
 import { headFor, metaTags, jsonLdText } from "../src/lib/seo-head.js";
 import { previewOf } from "../src/lib/blog.js";
@@ -151,8 +152,16 @@ export function headHtml(head, settings) {
   return meta + canonical + ld;
 }
 
-/** Serve a storefront address: the built shell, with this page's head in it. */
-export async function serveShell(c) {
+/**
+ * Serve a storefront address: the built shell, with this page's head in it.
+ * Every visitor to an address gets the same page, so it comes from a 30-second
+ * edge copy (worker/edge-cache.js) keyed to this build.
+ */
+export function serveShell(c) {
+  return edgeCached(c, 30, () => buildShell(c));
+}
+
+async function buildShell(c) {
   const url = new URL(c.req.url);
   // The shell itself — always "/", so the asset store hands back index.html
   // whatever address was asked for, and never a 304 with no body to rewrite.

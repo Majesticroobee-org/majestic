@@ -4,7 +4,7 @@ import { getSettings, loadProducts, normalizeContact, fmtNaira, displayTime, dis
 import { computeSegments, dealIsLive, daysBefore, embedUrlFor, firstName, NEW_ARRIVAL_DAYS, pickDailyDeal, resolveDailyDeal, applyDailyDealPricing } from "./merch.js";
 import { lowStockLines } from "./inventory.js";
 import { loadHomeBlocks, resolveHomeBlocks } from "./home.js";
-import { ingest, stitchVisitor } from "./insights.js";
+import { ingest, queueIngest, stitchVisitor } from "./insights.js";
 import { loadAffinity } from "./affinity.js";
 import { loadRatings } from "./reviews.js";
 import { joinList, perkFor, applySignupPerk, releaseSignupPerk } from "./signup.js";
@@ -15,7 +15,8 @@ import { previewOf, plain, readingMinutes } from "../src/lib/blog.js";
 import { emitEvent } from "./events.js";
 import { cleanAttribution } from "./attribution.js";
 import { sendMetaPurchase } from "./meta.js";
-import { cardEnabled, initializePayment, verifyPayment, handleWebhook, resumePayment, CARD_LABEL } from "./payments.js";
+import { edgeCached } from "./edge-cache.js";
+import { cardEnabled, initializePayment, verifyPayment, handleWebhook, resumePayment, CARD_LABEL, TRANSFER_HOLD_HOURS } from "./payments.js";
 import { getReward, rewardRefusal, computeRewardDiscount, claimReward, releaseReward, freeItemName } from "./rewards.js";
 
 export const shop = new Hono();
@@ -77,8 +78,12 @@ async function storeCatalogue(db, { liveOnly = true, settings = null, now = Date
   return { products: applyDailyDealPricing(products, dailyDeal), dailyDeal };
 }
 
-// Bootstrap payload: settings + catalogue + stores.
-shop.get("/store", async (c) => {
+// Bootstrap payload: settings + catalogue + stores. The same for every shopper,
+// so it is served from a 30-second edge copy (worker/edge-cache.js) — the order
+// itself is always priced and stock-checked live.
+shop.get("/store", (c) => edgeCached(c, 30, () => buildStore(c)));
+
+async function buildStore(c) {
   const db = c.env.DB;
   const settings = await getSettings(db);
   const areasByCity = await loadDeliveryAreas(db);
@@ -185,8 +190,11 @@ shop.get("/store", async (c) => {
     "SELECT slug, title FROM content_pages WHERE live=1 AND in_footer=1 ORDER BY sort, slug"
   ).all()).results.map((r) => ({ slug: r.slug, title: r.title }));
 
-  return c.json({ settings, locations, categories, collections, products, popup, pay, deals, dailyDeal, segments, brands, testimonials, blog, pages, homeBlocks, alsoViewed });
-});
+  // The ERP link's settings (its address, paths and field map) are the
+  // shop's plumbing, not the storefront's business.
+  const publicSettings = Object.fromEntries(Object.entries(settings).filter(([k]) => !/^erp/i.test(k)));
+  return c.json({ settings: publicSettings, locations, categories, collections, products, popup, pay, deals, dailyDeal, segments, brands, testimonials, blog, pages, homeBlocks, alsoViewed });
+}
 
 // Units sold per product over the best-seller window. Only orders that were
 // actually paid for count — a cancelled order or an abandoned card attempt is
@@ -303,7 +311,10 @@ shop.get("/pages/:slug", async (c) => {
 // orders, reduced to a first name, a city and what was bought. No surname, no
 // contact detail and no order number ever leaves this endpoint — it is a public
 // route, so what it returns is what anyone can read.
-shop.get("/social-proof", async (c) => {
+// Every open tab polls this every two minutes; one edge copy a minute serves
+// them all.
+shop.get("/social-proof", (c) => edgeCached(c, 60, () => socialProof(c)));
+async function socialProof(c) {
   const db = c.env.DB;
   const settings = await getSettings(db);
   if (settings.purchasePopups === false) return c.json({ enabled: false, purchases: [] });
@@ -345,7 +356,7 @@ shop.get("/social-proof", async (c) => {
     intervalMs: Math.max(4000, Math.min(120000, parseInt(settings.purchasePopupIntervalMs, 10) || 14000)),
     purchases,
   });
-});
+}
 
 // Joining the list: the sign-up pop-up (name, email, phone, email consent —
 // and the sign-up gift on the next order) or the newsletter box (email only).
@@ -439,11 +450,22 @@ shop.post("/promos/validate", async (c) => {
 // layer for this endpoint is a Cloudflare rate-limiting rule (BUILD-MAP §6).
 shop.post("/track", async (c) => {
   try {
-    await ingest(c.env, await c.req.json(), {
+    const raw = await c.req.text();
+    // A report is a few events; anything this large is not one.
+    if (raw.length > 32 * 1024) return c.body(null, 204);
+    const job = {
+      body: JSON.parse(raw),
       ua: c.req.header("user-agent") || "",
       country: c.req.header("cf-ipcountry") || "",
       cfVerifiedBot: !!(c.req.raw.cf && c.req.raw.cf.verifiedBotCategory),
-    });
+    };
+    // Reports from every shopper this instance is serving leave together
+    // (worker/insights.js, queueIngest). Without an execution context — tests,
+    // scripts — the report is written straight away.
+    let waitUntil = null;
+    try { waitUntil = (p) => c.executionCtx.waitUntil(p); } catch { /* none */ }
+    if (waitUntil) queueIngest(c.env, waitUntil, job);
+    else await ingest(c.env, job.body, job);
   } catch { /* measurement never surfaces to a shopper */ }
   return c.body(null, 204);
 });
@@ -556,15 +578,24 @@ shop.post("/waitlist", async (c) => {
   return c.json({ ok: true });
 });
 
-// Numbered from the highest numeric order so far. An order number that isn't
-// a number (a hand-entered or imported one) is stepped over rather than read
-// as NaN — which would make every checkout after it collide on "MR-NaN".
+// Order numbers come from one atomic counter (migration 0037): two checkouts in
+// the same instant can never be handed the same number. An imported or
+// hand-entered order that already holds the next number is stepped over.
 async function nextOrderNo(db) {
-  const row = await db.prepare(
-    "SELECT no FROM orders WHERE substr(no, 4) GLOB '[0-9]*' AND substr(no, 4) NOT GLOB '*[^0-9]*' ORDER BY CAST(substr(no, 4) AS INTEGER) DESC LIMIT 1"
-  ).first();
-  const last = row ? parseInt(row.no.slice(3), 10) : NaN;
-  return "MR-" + (Number.isFinite(last) ? last + 1 : 10001);
+  for (let i = 0; i < 20; i++) {
+    const row = await db.prepare("UPDATE counters SET v = v + 1 WHERE k = 'order_no' RETURNING v").first();
+    if (!row) {
+      // A database the migration hasn't reached yet: the old way, once.
+      const last = await db.prepare(
+        "SELECT no FROM orders WHERE substr(no, 4) GLOB '[0-9]*' AND substr(no, 4) NOT GLOB '*[^0-9]*' ORDER BY CAST(substr(no, 4) AS INTEGER) DESC LIMIT 1"
+      ).first();
+      const n = last ? parseInt(last.no.slice(3), 10) : NaN;
+      return "MR-" + (Number.isFinite(n) ? n + 1 : 10001);
+    }
+    const no = "MR-" + row.v;
+    if (!(await db.prepare("SELECT 1 FROM orders WHERE no=?").bind(no).first())) return no;
+  }
+  throw new Error("couldn't allocate an order number");
 }
 
 // Resolve cart items against the live catalogue. Returns { lines } or { error }.
@@ -804,9 +835,12 @@ shop.post("/orders", async (c) => {
       db.prepare("INSERT INTO order_items (order_no, product_id, variant_id, sku, name, size, qty, unit_ngn, location_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(no, l.product.id, l.variant.id, l.variant.sku || null, l.product.name, l.variant.size, l.qty, l.variant.ngn, from)
     );
-    // Reserve stock at the store that parcel ships from (never below zero).
+    // Reserve stock at the store that parcel ships from. Not clamped: if a
+    // shopper who checked out a moment earlier took the last one, this would
+    // go below zero, and the database refuses it (migration 0037), which
+    // aborts this whole order — rather than selling a bottle nobody has.
     statements.push(
-      db.prepare("UPDATE stock SET qty = MAX(0, qty - ?) WHERE variant_id=? AND location_id=?").bind(l.qty, l.variant.id, from)
+      db.prepare("UPDATE stock SET qty = qty - ? WHERE variant_id=? AND location_id=?").bind(l.qty, l.variant.id, from)
     );
   }
   // The timeline a shopper reads. Each line says what has happened to their
@@ -829,6 +863,12 @@ shop.post("/orders", async (c) => {
   if (promo) {
     statements.push(db.prepare("UPDATE promos SET redemptions = redemptions + 1 WHERE code=?").bind(promo.code));
   }
+  // A transfer or WhatsApp order holds its stock until staff confirm the
+  // money or move it on — not forever. A card order gets its (shorter) hold
+  // when the checkout opens (worker/payments.js).
+  if (pay !== "card") {
+    statements.push(db.prepare("UPDATE orders SET pay_expires_at = datetime('now', ?) WHERE no=?").bind(`+${TRANSFER_HOLD_HOURS} hours`, no));
+  }
   const contactKey = normalizeContact(customer.email || customer.phone);
   if (contactKey) {
     statements.push(db.prepare("UPDATE abandoned_checkouts SET converted=1, updated_at=datetime('now') WHERE contact_key=?").bind(contactKey));
@@ -840,6 +880,9 @@ shop.post("/orders", async (c) => {
     // Put it back — scoped to this order number, so a code another checkout
     // has legitimately taken in the meantime is never resurrected.
     if (reward) await releaseReward(db, reward.code, no);
+    if (/out_of_stock/.test(String(e && e.message))) {
+      return c.json({ error: "Someone just bought the last of an item in your cart. Please check your cart and try again.", soldOut: true }, 409);
+    }
     throw e;
   }
 
@@ -948,9 +991,11 @@ shop.get("/orders/track", async (c) => {
   const contact = normalizeContact(c.req.query("contact"));
   const db = c.env.DB;
   const order = no && (await db.prepare("SELECT * FROM orders WHERE no=?").bind(no).first());
-  if (!order) return c.json({ error: "We couldn't find that order — check the number." }, 404);
-  if (contact && contact !== normalizeContact(order.phone) && contact !== normalizeContact(order.email))
-    return c.json({ error: "Use the phone or email you ordered with." }, 403);
+  // The contact is required, and a wrong one gets the same answer as a wrong
+  // number: order numbers run in sequence, so anything that confirmed one
+  // exists would let someone walk the shop's whole order book.
+  const nope = () => c.json({ error: "We couldn't find that order — check the number, and use the phone or email you ordered with." }, 404);
+  if (!order || !contact || (contact !== normalizeContact(order.phone) && contact !== normalizeContact(order.email))) return nope();
   const events = (await db.prepare("SELECT * FROM order_events WHERE order_no=? ORDER BY sort").bind(no).all()).results;
   // Orders placed before split shipments existed have no shipment rows — they
   // all shipped whole from fulfilled_from.

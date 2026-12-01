@@ -12,7 +12,8 @@ import { overview as insightOverview, segmentCounts, segmentRows, soldOutDemand,
 import { channelOf } from "./attribution.js";
 import { purchaseEvent, postEvents } from "./meta.js";
 import { rebuildAffinity } from "./affinity.js";
-import { markPaidManually, releaseExpiredOrders, squadMode, isCardOrder } from "./payments.js";
+import { markPaidManually, releaseExpiredOrders, squadMode, isCardOrder, releaseStock, retakeStock } from "./payments.js";
+import { releaseReward } from "./rewards.js";
 import { clientIp, loginBuckets, checkThrottle, recordFailure, clearFailures, lockedMessage } from "./ratelimit.js";
 import { parseEmbed, embedUrlFor, dealIsLive, pickDailyDeal, resolveDailyDeal } from "./merch.js";
 import { putMedia, migrateToR2 } from "./media.js";
@@ -752,6 +753,8 @@ admin.patch("/stock", async (c) => {
     ? await db.prepare("SELECT id FROM variants WHERE id=?").bind(parseInt(variantId, 10)).first()
     : await db.prepare("SELECT id FROM variants WHERE product_id=? AND size=?").bind(productId, size).first();
   if (!v || !(await locationIds(db)).includes(location)) return c.json({ error: "Unknown variant." }, 400);
+  const me = c.get("admin");
+  if (me.role !== "super" && location !== me.scope) return c.json({ error: "You can only change your own store's stock." }, 403);
   const before = await db.prepare("SELECT qty FROM stock WHERE variant_id=? AND location_id=?").bind(v.id, location).first();
   await db.prepare(
     `INSERT INTO stock (variant_id, location_id, qty) VALUES (?, ?, MAX(0, ?))
@@ -797,6 +800,9 @@ admin.post("/promos", async (c) => {
   const cleanCode = String(code || "").toUpperCase().replace(/\s/g, "");
   const v = parseInt(value, 10) || 0;
   if (!cleanCode || (!v && kind !== "ship")) return c.json({ error: "A code and a value make a sale." }, 400);
+  if (!["pct", "amt", "ship"].includes(kind || "pct")) return c.json({ error: "Pick what the code takes off." }, 400);
+  // More than 100% off would make an order's total negative.
+  if (v < 0 || ((kind || "pct") === "pct" && v > 100)) return c.json({ error: "A percentage is between 1 and 100." }, 400);
   const startsAt = isoDate(starts);
   const endsAt = isoDate(ends);
   if (startsAt && endsAt && endsAt < startsAt) return c.json({ error: "That sale would end before it starts." }, 400);
@@ -1047,11 +1053,32 @@ admin.patch("/orders/:no", async (c) => {
   if (!ORDER_STATUSES.includes(status)) return c.json({ error: "Bad status." }, 400);
   const no = c.req.param("no");
   const db = c.env.DB;
-  await db.prepare("UPDATE orders SET status=? WHERE no=?").bind(status, no).run();
+  const order = await db.prepare("SELECT * FROM orders WHERE no=?").bind(no).first();
+  if (!order) return c.json({ error: "Order not found." }, 404);
+  // A store manager runs their own store's orders: the ones it fulfils, or
+  // sends a parcel of.
+  const me = c.get("admin");
+  if (me.role !== "super") {
+    const mine = order.fulfilled_from === me.scope ||
+      (await db.prepare("SELECT 1 FROM order_shipments WHERE order_no=? AND location_id=?").bind(no, me.scope).first());
+    if (!mine) return c.json({ error: "That order belongs to another store." }, 403);
+  }
+  // Any decision about the order takes it off the unpaid-hold clock, so the
+  // sweep never cancels something staff are already handling.
+  await db.prepare("UPDATE orders SET status=?, pay_expires_at=CASE WHEN pay_status='paid' THEN pay_expires_at ELSE NULL END WHERE no=?").bind(status, no).run();
   // The first time it reaches the shopper is when the review email's clock
   // starts (worker/reviews.js).
-  // A cancelled order hands its sign-up gift back for the shopper's next one.
-  if (status === "Cancelled") await releaseSignupPerk(db, no);
+  if (status === "Cancelled" && order.status !== "Cancelled") {
+    // Cancelled before it left the building: the bottles go back on the shelf,
+    // and the sign-up gift and any reward code wait for the shopper's next
+    // order. Each is guarded, so a second cancel moves nothing.
+    if (!["In transit", "Delivered", "Collected"].includes(order.status)) await releaseStock(db, no);
+    await releaseSignupPerk(db, no);
+    if (order.reward_code) await releaseReward(db, order.reward_code, no);
+  } else if (order.status === "Cancelled" && status !== "Cancelled") {
+    // Brought back: take the stock again.
+    await retakeStock(db, no);
+  }
   if (status === "Delivered" || status === "Collected") {
     await db.prepare("UPDATE orders SET delivered_at = COALESCE(delivered_at, datetime('now')) WHERE no=?").bind(no).run();
   }
@@ -1088,6 +1115,24 @@ admin.get("/settings", async (c) => {
   const locations = (await allLocations(db)).map(locationOut);
   return c.json({ settings, locations });
 });
+
+// Settings only a super admin may change: where money goes (bank details,
+// rewards, the sign-up gift, prices and delivery fees for every store), where
+// customers are sent (the site address, the contact phone WhatsApp orders go
+// to, the booking page), what runs on every page (analytics and ad tags), and
+// the ERP link — whose address is where the ERP credentials are sent.
+const SUPER_ONLY_SETTINGS = new Set([
+  "bankDetails", "siteUrl", "contactPhone", "contactEmail", "ngnPerUsd",
+  "crossCityShipNGN", "crossCityEta", "freeShipAbujaOver", "freeShipCity",
+  "ga4Id", "metaPixelId", "tiktokPixelId", "googleAdsId", "googleAdsPurchaseLabel", "clarityId", "gscVerification",
+  "insightsOn", "insightsRetainDays", "nudgeCode",
+  "signupPerk", "signupPerkOn",
+  "rewardsOn", "rewardEarnKind", "rewardEarnValue", "rewardEarnMinSpend", "rewardEarnScope", "rewardEarnExpiryDays", "rewardCodePrefix",
+  "consultCalendlyUrl",
+  "erpVendor", "erpOn", "erpBaseUrl", "erpAuthStyle", "erpPageStyle", "erpPaths", "erpFields", "erpEnvelopeKey", "erpCursorKey",
+  "erpPingPath", "erpPageSize", "erpPriceList", "erpPublish", "erpDefaultCat", "erpGroupUnits", "erpDefaultShop", "erpImportNew",
+  "erpEmptyGuardPct", "erpSyncEveryMins",
+]);
 
 admin.put("/settings", async (c) => {
   const { settings, locations } = await c.req.json();
@@ -1168,13 +1213,25 @@ admin.put("/settings", async (c) => {
     "rewardsOn", "rewardEarnKind", "rewardEarnValue", "rewardEarnMinSpend", "rewardEarnScope",
     "rewardEarnExpiryDays", "rewardCodePrefix",
   ];
+  // A store manager edits the shop's words and pictures. What moves money,
+  // points customers or credentials somewhere, or changes prices for every
+  // store is the owners' alone — those keys are dropped from a manager's save
+  // rather than refused, because the Settings screen sends the whole form back.
+  const me = c.get("admin");
+  const isSuper = me.role === "super";
   const patch = {};
-  for (const k of allowed) if (settings && settings[k] !== undefined) patch[k] = settings[k];
+  for (const k of allowed) {
+    if (!settings || settings[k] === undefined) continue;
+    if (!isSuper && SUPER_ONLY_SETTINGS.has(k)) continue;
+    patch[k] = settings[k];
+  }
   const next = await putSettings(db, patch);
   if (Array.isArray(locations)) {
     const known = (await allLocations(db)).map((l) => l.id);
     await db.batch(locations
       .filter((l) => known.includes(l.id))
+      // A manager keeps their own store's details current, and only theirs.
+      .filter((l) => isSuper || l.id === me.scope)
       .map((l) => db.prepare("UPDATE locations SET store=?, address=?, eta=?, phone=?, hours=?, maps_url=? WHERE id=?")
         .bind(l.store, l.address, l.eta, l.phone, String(l.hours || "").trim(), String(l.mapsUrl || "").trim(), l.id)));
   }
@@ -2377,12 +2434,12 @@ admin.patch("/automations/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-admin.get("/automation-runs", async (c) => {
+admin.get("/automation-runs", requireSuper, async (c) => {
   const rows = (await c.env.DB.prepare("SELECT r.*, a.name AS automation FROM automation_runs r JOIN automations a ON a.id=r.automation_id ORDER BY r.created_at DESC LIMIT 40").all()).results;
   return c.json({ runs: rows });
 });
 
-admin.get("/events", async (c) => {
+admin.get("/events", requireSuper, async (c) => {
   const rows = (await c.env.DB.prepare("SELECT id, type, entity, at FROM events ORDER BY id DESC LIMIT 40").all()).results;
   return c.json({ events: rows });
 });

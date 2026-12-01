@@ -202,7 +202,7 @@ export default function App() {
     if ((D.locations || []).length < 2) return;
     if (["checkout", "confirm", "review"].includes(pathToRoute().page)) return;
     const q = new URLSearchParams(window.location.search);
-    if (q.has("recover") || q.has("psorder") || q.has("reset")) return;
+    if (q.has("recover") || q.has("psorder") || q.has("sqorder") || q.has("reset") || q.has("verify")) return;
     try {
       if (localStorage.getItem("mr-city-ok") || sessionStorage.getItem("mr-city-asked")) return;
       sessionStorage.setItem("mr-city-asked", "1");
@@ -394,6 +394,26 @@ export default function App() {
     // link, then land on the dashboard the new password just unlocked.
     setResetToken("");
     window.history.replaceState(window.history.state, "", "/account");
+  }, []);
+  // The link in the "confirm your email" message: /account?verify=<token>.
+  // Confirming signs them in and brings their past orders and rewards across.
+  const [verifyMsg, setVerifyMsg] = useState("");
+  useEffect(() => {
+    const token = new URLSearchParams(window.location.search).get("verify");
+    if (!token) return;
+    window.history.replaceState(window.history.state, "", "/account");
+    api.post("/api/account/verify", { token })
+      .then((r) => {
+        localStorage.setItem("mr-cust-token", r.token);
+        setCustToken(r.token);
+        setCust(r.customer);
+        setVerifyMsg("Your email is confirmed — your orders and rewards are below.");
+      })
+      .catch((e) => setVerifyMsg(e.message));
+  }, []);
+  const resendVerify = useCallback(async () => {
+    const r = await api.post("/api/account/me/verify", {}, localStorage.getItem("mr-cust-token"));
+    return r.message || "Sent.";
   }, []);
   const updateProfile = useCallback(async (p) => { await api.patch("/api/account/me", p, localStorage.getItem("mr-cust-token")); loadCust(); }, [loadCust]);
   const addAddress = useCallback(async (a) => { await api.post("/api/account/addresses", a, localStorage.getItem("mr-cust-token")); loadCust(); }, [loadCust]);
@@ -1159,7 +1179,7 @@ export default function App() {
     denyConsent: () => { setConsent("denied"); setConsentState("denied"); },
     cust, custData, custRegister, custLogin, custLogout, updateProfile, addAddress, removeAddress, toggleWishlist, joinWaitlist,
     wishlist,
-    resetToken, custForgotPassword, custResetPassword,
+    resetToken, custForgotPassword, custResetPassword, verifyMsg, resendVerify,
   };
 
   // The shopping pages have a phone layout of their own (mobile-pages.jsx);

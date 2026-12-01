@@ -112,9 +112,12 @@ export async function emitEvent(env, type, { entity = null, payload = {}, ctx } 
 export async function sendTransactional(env, { to, subject, body, kind = "transactional" }) {
   const recipient = String(to || "").trim();
   const outcome = await sendEmail(env, { to: recipient, subject, text: body, tags: [kind] });
+  // Once a password reset has reached its owner, the link in it is theirs
+  // alone — the log keeps the fact of it, not a working copy of the key.
+  const kept = outcome.sent && kind === "password_reset" ? String(body).replace(/https?:\/\/\S+/g, "[link sent — not stored]") : body;
   await env.DB.prepare(
     "INSERT INTO automation_runs (automation_id, recipient, subject, body, status, detail, processed_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'))"
-  ).bind(kind, recipient, subject, body, outcome.sent ? "sent" : "queued", outcome.detail).run();
+  ).bind(kind, recipient, subject, kept, outcome.sent ? "sent" : "queued", outcome.detail).run();
   return outcome;
 }
 

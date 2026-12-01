@@ -27,7 +27,7 @@
 import { releaseSignupPerk } from "./signup.js";
 import { sendMetaPurchase } from "./meta.js";
 import { emitEvent } from "./events.js";
-import { issueEarnedReward } from "./rewards.js";
+import { issueEarnedReward, releaseReward } from "./rewards.js";
 import { getSettings } from "./util.js";
 
 const LIVE_API = "https://api-d.squadco.com";
@@ -60,6 +60,13 @@ export const isCardOrder = (order) => CARD_LABELS.includes(order && order.pay);
 export const HOLD_MINUTES = 45;
 
 export const CURRENCY = "NGN";
+
+// How long a bank-transfer or WhatsApp order holds its stock before the sweep
+// puts it back, if nobody has confirmed the money or moved the order on. The
+// checkout promises two hours; this is deliberately far longer, so an order
+// whose money landed overnight is never cancelled before staff are in. Any
+// status change in the admin (Packed, Ready, …) takes the order off the clock.
+export const TRANSFER_HOLD_HOURS = 48;
 
 export function cardEnabled(env) {
   return !!env.SQUAD_SECRET_KEY;
@@ -157,15 +164,16 @@ async function moveStock(db, no, direction) {
 
 // Give an order's reservation back. Returns true only if this call is the one
 // that did it — the conditional UPDATE is the lock.
-async function releaseStock(db, no) {
+export async function releaseStock(db, no) {
   const r = await db.prepare("UPDATE orders SET stock_released=1 WHERE no=? AND stock_released=0").bind(no).run();
   if (!r.meta.changes) return false;
   await moveStock(db, no, "release");
   return true;
 }
 
-// Take it back — for a payment that lands after the hold lapsed.
-async function retakeStock(db, no) {
+// Take it back — for a payment that lands after the hold lapsed, or an order a
+// manager brings back from Cancelled.
+export async function retakeStock(db, no) {
   const r = await db.prepare("UPDATE orders SET stock_released=0 WHERE no=? AND stock_released=1").bind(no).run();
   if (!r.meta.changes) return false;
   await moveStock(db, no, "reserve");
@@ -217,6 +225,9 @@ export async function markPaid(env, order, data, source) {
     .bind(order.no)
     .run();
   if (retaken) {
+    // It was stood down when the hold lapsed; the money says otherwise. Back
+    // into the queue, or it would sit paid-for and never be packed.
+    await db.prepare("UPDATE orders SET status='Processing' WHERE no=? AND status='Cancelled'").bind(order.no).run();
     await db
       .prepare("INSERT INTO order_events (order_no, step, detail, at, done, current, sort) VALUES (?, 'Payment arrived late', 'The hold had lapsed — stock re-reserved, please confirm availability.', NULL, 1, 0, 1)")
       .bind(order.no)
@@ -433,7 +444,7 @@ export async function releaseExpiredOrders(env) {
   const db = env.DB;
   const stale = (await db.prepare(
     `SELECT * FROM orders
-      WHERE pay_status='pending' AND stock_released=0
+      WHERE pay_status='pending' AND stock_released=0 AND status='Processing'
         AND pay_expires_at IS NOT NULL AND pay_expires_at <= datetime('now')
       LIMIT 50`
   ).all()).results;
@@ -448,8 +459,9 @@ export async function releaseExpiredOrders(env) {
       }
     }
     await releaseStock(db, order.no);
-    // A sign-up gift this order was carrying waits for the next one.
+    // A sign-up gift or reward code this order was carrying waits for the next.
     await releaseSignupPerk(db, order.no);
+    if (order.reward_code) await releaseReward(db, order.reward_code, order.no);
     await db
       .prepare("UPDATE orders SET pay_status='expired', status='Cancelled' WHERE no=? AND pay_status='pending'")
       .bind(order.no)
