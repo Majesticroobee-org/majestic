@@ -7,7 +7,7 @@
 //
 // The price set here is the price charged: worker/shop.js lays it over the
 // catalogue before the storefront reads a row, so the card, the grid, the cart
-// and the Paystack charge cannot disagree.
+// and the card charge cannot disagree.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api.js";
 import { Button, Input, Select, Switch } from "../ds/components.jsx";

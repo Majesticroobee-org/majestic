@@ -969,7 +969,7 @@ export function MobileCheckout({ ctx }) {
   const blocked = plan && plan.mode === "unavailable";
   const arrival = arrivalLine(ctx);
   const payDefs = [
-    { id: "paystack", label: "Card, transfer or USSD", note: "Pay securely with Paystack" },
+    { id: "card", label: "Card, transfer or USSD", note: "Pay securely with Squad" },
     { id: "transfer", label: "Bank transfer", note: "Held for 2 hours" },
     { id: "whatsapp", label: "Order on WhatsApp", note: "Confirm your order with us in chat" },
   ].filter((p) => ctx.payMethods[p.id]);
@@ -985,7 +985,7 @@ export function MobileCheckout({ ctx }) {
     : ctx.reconfirm ? `Confirm and pay ${totalLabel}`
       : co.pay === "whatsapp" ? `Send Order on WhatsApp · ${totalLabel}`
         : co.pay === "transfer" ? `Place Order · ${totalLabel}` : `Pay Securely · ${totalLabel}`;
-  const payNote = co.pay === "paystack" ? "Secured by Paystack" : co.pay === "transfer" ? "We hold your order for 2 hours" : "We'll confirm it with you in chat";
+  const payNote = co.pay === "card" ? "Secured by Squad" : co.pay === "transfer" ? "We hold your order for 2 hours" : "We'll confirm it with you in chat";
   const shipValue = cc.shipPending ? "Choose area" : ctx.planning && !plan ? "—" : cc.ship === 0 ? "Free" : ctx.fmt(cc.ship);
   const box = { ...card16, padding: "16px 14px", display: "flex", flexDirection: "column", gap: 10 };
   const secTitle = { fontFamily: "var(--font-display)", fontSize: 17, color: "var(--text-strong)" };
@@ -1030,7 +1030,7 @@ export function MobileCheckout({ ctx }) {
         <div style={secTitle}>1. Contact Information</div>
         <label style={label}>Full name<input value={co.name} onChange={(e) => set({ name: e.target.value })} autoComplete="name" style={field} /></label>
         <label style={label}>Phone (WhatsApp)<input type="tel" value={co.phone} onChange={(e) => set({ phone: e.target.value })} autoComplete="tel" placeholder="0803 000 0000" style={field} /></label>
-        <label style={label}>{co.pay === "paystack" ? "Email — your receipt goes here" : "Email (optional)"}<input type="email" value={co.email} onChange={(e) => set({ email: e.target.value })} autoComplete="email" style={field} /></label>
+        <label style={label}>{co.pay === "card" ? "Email — your receipt goes here" : "Email (optional)"}<input type="email" value={co.email} onChange={(e) => set({ email: e.target.value })} autoComplete="email" style={field} /></label>
       </div>
 
       <div style={box}>

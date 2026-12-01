@@ -72,7 +72,7 @@ const parseJson = (v, fallback) => {
  * Everything the connector needs, and whether it has it.
  *
  * The key and secret are Worker secrets (`ERP_API_KEY`, `ERP_API_SECRET`),
- * like `PAYSTACK_SECRET_KEY` — never in the database, never sent to a browser.
+ * like `SQUAD_SECRET_KEY` — never in the database, never sent to a browser.
  * Everything else is configuration the house owns without a deploy, which is
  * what makes pointing this at a different ERP a screen rather than a release.
  */

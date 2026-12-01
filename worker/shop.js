@@ -15,7 +15,7 @@ import { previewOf, plain, readingMinutes } from "../src/lib/blog.js";
 import { emitEvent } from "./events.js";
 import { cleanAttribution } from "./attribution.js";
 import { sendMetaPurchase } from "./meta.js";
-import { paystackEnabled, initializePayment, verifyPayment, handleWebhook, resumePayment } from "./payments.js";
+import { cardEnabled, initializePayment, verifyPayment, handleWebhook, resumePayment, CARD_LABEL } from "./payments.js";
 import { getReward, rewardRefusal, computeRewardDiscount, claimReward, releaseReward, freeItemName } from "./rewards.js";
 
 export const shop = new Hono();
@@ -58,7 +58,7 @@ function computeDiscount(promo, items) {
 //
 // Every public path that quotes money goes through here rather than through
 // loadProducts, because the offer has to be the same number on the countdown
-// card, in the grid, in the cart and on the Paystack charge. The admin keeps
+// card, in the grid, in the cart and on the card charge. The admin keeps
 // reading the raw table: what it edits is the usual price, not today's.
 async function storeCatalogue(db, { liveOnly = true, settings = null, now = Date.now() } = {}) {
   const cfg = settings || (await getSettings(db));
@@ -118,10 +118,10 @@ shop.get("/store", async (c) => {
     .prepare("SELECT title, message, cta FROM campaigns WHERE kind='Popup' AND status='Live' ORDER BY created_at DESC LIMIT 1")
     .first();
   // Which ways to pay the checkout may actually offer. Card depends on a
-  // Paystack key being present, and the storefront must know that up front —
+  // Squad key being present, and the storefront must know that up front —
   // offering a method the server will refuse is a dead end at the last step.
   const pay = {
-    paystack: paystackEnabled(c.env),
+    card: cardEnabled(c.env),
     transfer: true,
     whatsapp: !!settings.contactPhone,
   };
@@ -198,7 +198,7 @@ async function bestSellerUnits(db, settings) {
     `SELECT i.product_id AS pid, SUM(i.qty) AS units
        FROM order_items i JOIN orders o ON o.no = i.order_no
       WHERE o.status <> 'Cancelled'
-        AND (o.pay_status = 'paid' OR o.pay <> 'Paystack')
+        AND (o.pay_status = 'paid' OR o.pay NOT IN ('Card (Squad)','Paystack'))
         AND date(o.placed_at) >= ?
       GROUP BY i.product_id`
   ).bind(since).all()).results;
@@ -314,7 +314,7 @@ shop.get("/social-proof", async (c) => {
     `SELECT o.customer, o.city, o.placed_at, i.name AS item, i.size
        FROM orders o JOIN order_items i ON i.order_no = o.no
       WHERE o.status <> 'Cancelled'
-        AND (o.pay_status = 'paid' OR o.pay <> 'Paystack')
+        AND (o.pay_status = 'paid' OR o.pay NOT IN ('Card (Squad)','Paystack'))
         AND o.placed_at >= datetime('now', ?)
       ORDER BY o.placed_at DESC
       LIMIT 40`
@@ -638,7 +638,7 @@ function publicPlan(plan) {
   };
 }
 
-const PAY_METHODS = { paystack: "Paystack", transfer: "Bank transfer", whatsapp: "WhatsApp" };
+const PAY_METHODS = { card: CARD_LABEL, transfer: "Bank transfer", whatsapp: "WhatsApp" };
 
 // Everything the shopper types is checked here rather than in the browser, so a
 // request that skips the form still can't write a half-formed order.
@@ -649,18 +649,20 @@ function validateOrder({ customer, city, fulfill, pay, items, locations }) {
   if (!Array.isArray(items) || !items.length) return "Your cart is empty.";
   if (!locations.some((l) => l.id === city)) return "Choose a city.";
   if (!PAY_METHODS[pay]) return "Choose how you'd like to pay.";
-  // Paystack keys a transaction to an email address — it is where the receipt
+  // The gateway keys a transaction to an email address — it is where the receipt
   // goes and how a charge is reconciled, so a card order can't proceed without
   // one. The other methods are settled by a human and only need the phone.
   const email = String(customer.email || "").trim();
-  if (pay === "paystack" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return "Enter a valid email address for your receipt.";
+  if (pay === "card" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return "Enter a valid email address for your receipt.";
   return null;
 }
 
 shop.post("/orders", async (c) => {
   const db = c.env.DB;
   const body = await c.req.json();
-  const { customer = {}, city, fulfill, pay, promo: promoCode, items, acceptSplit, area: areaId } = body;
+  const { customer = {}, city, fulfill, promo: promoCode, items, acceptSplit, area: areaId } = body;
+  // A checkout page opened before the switch to Squad still says "paystack".
+  const pay = body.pay === "paystack" ? "card" : body.pay;
   // Where the shopper came from (an ad, a tagged link, a referring site), and
   // whether they accepted marketing cookies — which alone lets the sale be
   // reported to Meta. See worker/attribution.js and worker/meta.js.
@@ -670,7 +672,7 @@ shop.post("/orders", async (c) => {
   const locations = await activeLocations(db);
   const invalid = validateOrder({ customer, city, fulfill, pay, items, locations });
   if (invalid) return c.json({ error: invalid }, 400);
-  if (pay === "paystack" && !paystackEnabled(c.env))
+  if (pay === "card" && !cardEnabled(c.env))
     return c.json({ error: "Card payment is unavailable right now — choose bank transfer or WhatsApp." }, 400);
 
   const settings = await getSettings(db);
@@ -779,7 +781,7 @@ shop.post("/orders", async (c) => {
       // As priced: the area and the zone it was in, kept as text so a zone
       // edited later doesn't rewrite what this order was charged for.
       collect ? "" : where.label, collect ? "" : where.zone,
-      loc, method, payLabels[pay] || "Paystack",
+      loc, method, payLabels[pay] || CARD_LABEL,
       promo ? promo.code : null, reward ? reward.code : null,
       subtotal, discount, shipping, total, allInCity ? 1 : 0,
       src.source, src.medium, src.campaign, src.click, src.clickId, src.referrer, src.landing, src.fbc, src.fbp,
@@ -881,13 +883,13 @@ shop.post("/orders", async (c) => {
   };
 
   // A transfer or WhatsApp order is the purchase, so Meta hears about it now; a
-  // card order waits until Paystack confirms the money (worker/payments.js).
-  if (pay !== "paystack") {
+  // card order waits until Squad confirms the money (worker/payments.js).
+  if (pay !== "card") {
     if (holdForMeta) c.executionCtx.waitUntil(sendMetaPurchase(c.env, no));
     return c.json({ order });
   }
 
-  // Card orders hand off to Paystack. If that hand-off fails there is nothing
+  // Card orders hand off to Squad. If that hand-off fails there is nothing
   // for the shopper to pay against, so the order is stood down and its stock
   // goes straight back on the shelf rather than being held by a dead order.
   const init = await initializePayment(c.env, {
@@ -904,7 +906,7 @@ shop.post("/orders", async (c) => {
     ]);
     return c.json({ error: init.error }, 502);
   }
-  return c.json({ order, paystackUrl: init.url });
+  return c.json({ order, payUrl: init.url });
 });
 
 // Pay for an order that was placed but never settled — the card was declined,
@@ -920,13 +922,13 @@ shop.post("/orders/:no/pay", async (c) => {
     return c.json({ error: "Use the phone or email you ordered with." }, 403);
   const r = await resumePayment(c.env, order, new URL(c.req.url).origin);
   if (r.error) return c.json({ error: r.error }, 400);
-  return c.json({ paystackUrl: r.url });
+  return c.json({ payUrl: r.url });
 });
 
-// The redirect leg. The shopper is back from Paystack; the browser only tells
+// The redirect leg. The shopper is back from Squad; the browser only tells
 // us *which* order to ask about, and the gateway is asked directly whether it
 // was actually paid for.
-shop.get("/paystack/verify", async (c) => {
+shop.get("/squad/verify", async (c) => {
   const r = await verifyPayment(c.env, String(c.req.query("order") || "").trim().toUpperCase());
   if (r.error) return c.json({ error: r.error }, r.status || 400);
   return c.json({ ok: true, paid: r.paid });
@@ -934,9 +936,9 @@ shop.get("/paystack/verify", async (c) => {
 
 // The server-to-server leg — signed, and the one that arrives even when the
 // shopper closes the tab on their bank's 3-D Secure page.
-shop.post("/paystack/webhook", async (c) => {
+shop.post("/squad/webhook", async (c) => {
   const raw = await c.req.text();
-  const r = await handleWebhook(c.env, raw, c.req.header("x-paystack-signature"));
+  const r = await handleWebhook(c.env, raw, c.req.header("x-squad-encrypted-body"));
   return c.text(r.text, r.status);
 });
 

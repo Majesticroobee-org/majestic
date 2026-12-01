@@ -122,7 +122,7 @@ const csp = (headers.split(/\r?\n/).find((l) => l.trim().startsWith("Content-Sec
 const frameSrc = (csp.match(/frame-src ([^;]*);/) || [])[1] || "";
 check("the policy lets the calendar frame", frameSrc.includes("https://calendly.com"), true);
 check("...and nothing was dropped from it on the way",
-  ["checkout.paystack.com", "www.instagram.com", "www.tiktok.com", "www.youtube.com"].filter((h) => !frameSrc.includes(h)), []);
+  ["pay.squadco.com", "www.instagram.com", "www.tiktok.com", "www.youtube.com"].filter((h) => !frameSrc.includes(h)), []);
 check("no Calendly script is allowed, because none is loaded",
   /script-src[^;]*calendly/.test(csp), false);
 

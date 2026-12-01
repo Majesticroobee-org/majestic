@@ -83,6 +83,71 @@ const brand = (
   </>
 );
 
+// Sign in with a code emailed to an authorised address — the default whenever
+// the shop's email is connected, so nobody has a password to forget.
+function CodeLogin({ onAuth, onPassword }) {
+  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [totp, setTotp] = useState("");
+  const [needTotp, setNeedTotp] = useState(false);
+  const [sent, setSent] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const ask = async (e) => {
+    if (e) e.preventDefault();
+    if (busy) return;
+    setBusy(true); setErr("");
+    try {
+      const r = await api.post("/api/admin/login/code", { email: email.trim() });
+      setSent(r.message || "Check your email for a code.");
+      setCode(""); setNeedTotp(false); setTotp("");
+    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+  };
+  const verify = async (e) => {
+    if (e) e.preventDefault();
+    if (busy) return;
+    setBusy(true); setErr("");
+    try {
+      const body = { email: email.trim(), code };
+      if (needTotp) body.totp = totp;
+      const r = await api.post("/api/admin/login/code/verify", body);
+      onAuth(r.token);
+    } catch (e) {
+      if (e.data && e.data.needTotp) setNeedTotp(true);
+      setErr(e.message);
+    } finally { setBusy(false); }
+  };
+  const linkBtn = { background: "none", border: "none", cursor: "pointer", fontSize: 12.5, color: "var(--mr-purple-700)", padding: 0, fontFamily: "var(--font-sans)" };
+  if (!sent) {
+    return (
+      <form onSubmit={ask} style={{ textAlign: "left", display: "flex", flexDirection: "column", gap: 14 }}>
+        <Input label="Work email" name="email" type="email" autoComplete="email" autoCapitalize="none" autoCorrect="off" spellCheck={false} autoFocus
+          value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@majesticroobee.shop" />
+        {err && <div role="alert" style={{ fontSize: 12.5, color: "#c0587a" }}>{err}</div>}
+        <Button type="submit" variant="primary" block disabled={busy || !email.trim()}>{busy ? "Sending…" : "Email me a sign-in code"}</Button>
+        <button type="button" onClick={onPassword} style={linkBtn}>Sign in with a password instead</button>
+      </form>
+    );
+  }
+  return (
+    <form onSubmit={verify} style={{ textAlign: "left", display: "flex", flexDirection: "column", gap: 14 }}>
+      <div style={{ fontSize: 13, color: "var(--text-body)", lineHeight: 1.55 }}>{sent}</div>
+      <Input label="6-digit code" name="code" inputMode="numeric" autoComplete="one-time-code" autoFocus
+        value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="123456" />
+      {needTotp && (
+        <Input label="2FA code (from your authenticator app)" name="totp" inputMode="numeric"
+          value={totp} onChange={(e) => setTotp(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="123456" />
+      )}
+      {err && <div role="alert" style={{ fontSize: 12.5, color: "#c0587a" }}>{err}</div>}
+      <Button type="submit" variant="primary" block disabled={busy || code.length !== 6}>{busy ? "Checking…" : "Sign in"}</Button>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+        <button type="button" onClick={() => { setSent(""); setErr(""); }} style={linkBtn}>Use a different email</button>
+        <button type="button" onClick={ask} disabled={busy} style={linkBtn}>Send a new code</button>
+      </div>
+    </form>
+  );
+}
+
 // A real <form>: on a phone that is what gives the keyboard its "Go" key and
 // lets a password manager fill the fields.
 function Login({ onAuth }) {
@@ -92,6 +157,13 @@ function Login({ onAuth }) {
   const [needTotp, setNeedTotp] = useState(false);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  // null while asking the server; then "code" when email sign-in is on.
+  const [mode, setMode] = useState(null);
+  useEffect(() => {
+    api.get("/api/admin/login/options")
+      .then((o) => setMode(o && o.emailCode ? "code" : "password"))
+      .catch(() => setMode("password"));
+  }, []);
   const submit = async (e) => {
     if (e) e.preventDefault();
     if (busy) return;
@@ -114,18 +186,27 @@ function Login({ onAuth }) {
     <div style={shell}>
       <div style={panel}>
         {brand}
-        <form onSubmit={submit} style={{ textAlign: "left", display: "flex", flexDirection: "column", gap: 14 }}>
-          <Input label="Username" name="username" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false}
-            value={username} onChange={(e) => setUsername(e.target.value)} />
-          <Input label="Password" name="password" type="password" autoComplete="current-password"
-            value={pw} onChange={(e) => setPw(e.target.value)} />
-          {needTotp && (
-            <Input label="2FA code" name="totp" inputMode="numeric" autoComplete="one-time-code" autoFocus
-              value={totp} onChange={(e) => setTotp(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="123456" />
-          )}
-          {err && <div role="alert" style={{ fontSize: 12.5, color: "#c0587a" }}>{err}</div>}
-          <Button type="submit" variant="primary" block disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
-        </form>
+        {mode === "code" ? (
+          <CodeLogin onAuth={onAuth} onPassword={() => setMode("password-only")} />
+        ) : (
+          <form onSubmit={submit} style={{ textAlign: "left", display: "flex", flexDirection: "column", gap: 14 }}>
+            <Input label="Username" name="username" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false}
+              value={username} onChange={(e) => setUsername(e.target.value)} />
+            <Input label="Password" name="password" type="password" autoComplete="current-password"
+              value={pw} onChange={(e) => setPw(e.target.value)} />
+            {needTotp && (
+              <Input label="2FA code" name="totp" inputMode="numeric" autoComplete="one-time-code" autoFocus
+                value={totp} onChange={(e) => setTotp(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="123456" />
+            )}
+            {err && <div role="alert" style={{ fontSize: 12.5, color: "#c0587a" }}>{err}</div>}
+            <Button type="submit" variant="primary" block disabled={busy}>{busy ? "Signing in…" : "Sign in"}</Button>
+            {mode === "password-only" && (
+              <button type="button" onClick={() => setMode("code")} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 12.5, color: "var(--mr-purple-700)", padding: 0, fontFamily: "var(--font-sans)" }}>
+                Email me a sign-in code instead
+              </button>
+            )}
+          </form>
+        )}
         <a href="/" style={{ display: "inline-block", marginTop: 18, fontSize: 12.5, color: "var(--text-muted)" }}>Back to store</a>
       </div>
     </div>

@@ -1156,9 +1156,9 @@ function PayButton({ ctx }) {
     <div>
       <Button variant="gold" size="lg" block disabled={ctx.placing || blocked} onClick={ctx.placeOrder}>{label}</Button>
       {ctx.coErr && <div role="alert" style={{ fontSize: 12.5, color: "#c0587a", marginTop: 10, textAlign: "center", lineHeight: 1.5 }}>{ctx.coErr}</div>}
-      {co.pay === "paystack" && (
+      {co.pay === "card" && (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontSize: 11.5, color: "var(--text-muted)", marginTop: 12 }}>
-          <LockIcon />Secured by Paystack
+          <LockIcon />Secured by Squad
         </div>
       )}
     </div>
@@ -1184,7 +1184,7 @@ export function CheckoutPage({ ctx }) {
   // Only methods the server will accept — a card option with no gateway behind
   // it is a dead end at the last step.
   const payDefs = [
-    { id: "paystack", label: "Card, transfer or USSD", note: "Pay securely with Paystack" },
+    { id: "card", label: "Card, transfer or USSD", note: "Pay securely with Squad" },
     { id: "transfer", label: "Bank transfer", note: "Held for 2 hours" },
     { id: "whatsapp", label: "WhatsApp", note: "Finish with us in chat" },
   ].filter((p) => ctx.payMethods[p.id]);
@@ -1247,7 +1247,7 @@ export function CheckoutPage({ ctx }) {
               <Input label="Full name" value={co.name} onChange={(e) => setCo({ ...co, name: e.target.value })} autoComplete="name" />
               <Input label="Phone" type="tel" value={co.phone} onChange={(e) => setCo({ ...co, phone: e.target.value })} autoComplete="tel" />
               <Input
-                label={co.pay === "paystack" ? "Email" : "Email (optional)"}
+                label={co.pay === "card" ? "Email" : "Email (optional)"}
                 type="email" value={co.email} onChange={(e) => setCo({ ...co, email: e.target.value })}
                 autoComplete="email" hint="Your receipt goes here"
               />
@@ -1282,7 +1282,7 @@ export function ConfirmPage({ ctx }) {
   if (!p) return <HomePage ctx={ctx} />;
   // A card order comes back from the gateway either settled or not. Anything
   // else was placed to be paid for by hand and is simply confirmed.
-  const awaitingCard = p.payKey === "paystack" && p.paid === false;
+  const awaitingCard = p.payKey === "card" && p.paid === false;
   const line = { display: "flex", justifyContent: "space-between", gap: 16, fontSize: 13.5, padding: "11px 0", borderTop: "1px solid var(--border-hairline)" };
   return (
     <main style={{ maxWidth: 560, margin: "0 auto", padding: `clamp(36px, 6vw, 64px) ${PAD}` }}>

@@ -8,7 +8,7 @@
 // it is free.
 //
 // Shared by the worker (which charges) and the storefront (which previews), so
-// the number in the dropdown is the number on the Paystack charge.
+// the number in the dropdown is the number on the card charge.
 
 // The dropdown's last option, offered only where the house allows it: an area
 // that isn't on the list pays the store's standard fee.

@@ -2,7 +2,7 @@ name: Deploy to Cloudflare
 
 on:
   push:
-    branches: [main, claude/cloudflare-deploy-checkout-paystack-8dwtr3]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -106,23 +106,25 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
           ADMIN_TOKEN_SECRET: ${{ secrets.ADMIN_TOKEN_SECRET }}
-          PAYSTACK_SECRET_KEY: ${{ secrets.PAYSTACK_SECRET_KEY }}
+          SQUAD_SECRET_KEY: ${{ secrets.SQUAD_SECRET_KEY }}
           ERP_API_KEY: ${{ secrets.ERP_API_KEY }}
           ERP_API_SECRET: ${{ secrets.ERP_API_SECRET }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           RESEND_FROM: ${{ secrets.RESEND_FROM }}
           RESEND_REPLY_TO: ${{ secrets.RESEND_REPLY_TO }}
           META_CAPI_TOKEN: ${{ secrets.META_CAPI_TOKEN }}
+          STAFF_EMAILS: ${{ secrets.STAFF_EMAILS }}
         run: |
           if [ -n "$ADMIN_PASSWORD" ]; then printf '%s' "$ADMIN_PASSWORD" | npx wrangler secret put ADMIN_PASSWORD; fi
           if [ -n "$ADMIN_TOKEN_SECRET" ]; then printf '%s' "$ADMIN_TOKEN_SECRET" | npx wrangler secret put ADMIN_TOKEN_SECRET; fi
-          if [ -n "$PAYSTACK_SECRET_KEY" ]; then printf '%s' "$PAYSTACK_SECRET_KEY" | npx wrangler secret put PAYSTACK_SECRET_KEY; fi
+          if [ -n "$SQUAD_SECRET_KEY" ]; then printf '%s' "$SQUAD_SECRET_KEY" | npx wrangler secret put SQUAD_SECRET_KEY; fi
           if [ -n "$ERP_API_KEY" ]; then printf '%s' "$ERP_API_KEY" | npx wrangler secret put ERP_API_KEY; fi
           if [ -n "$ERP_API_SECRET" ]; then printf '%s' "$ERP_API_SECRET" | npx wrangler secret put ERP_API_SECRET; fi
           if [ -n "$RESEND_API_KEY" ]; then printf '%s' "$RESEND_API_KEY" | npx wrangler secret put RESEND_API_KEY; fi
           if [ -n "$RESEND_FROM" ]; then printf '%s' "$RESEND_FROM" | npx wrangler secret put RESEND_FROM; fi
           if [ -n "$RESEND_REPLY_TO" ]; then printf '%s' "$RESEND_REPLY_TO" | npx wrangler secret put RESEND_REPLY_TO; fi
           if [ -n "$META_CAPI_TOKEN" ]; then printf '%s' "$META_CAPI_TOKEN" | npx wrangler secret put META_CAPI_TOKEN; fi
+          if [ -n "$STAFF_EMAILS" ]; then printf '%s' "$STAFF_EMAILS" | npx wrangler secret put STAFF_EMAILS; fi
 
       # ---- Confirm what actually went live --------------------------------
       #
@@ -163,8 +165,8 @@ jobs:
           echo "bad login -> HTTP $code"; test "$code" = "401"
           # A forged webhook must never settle an order. Cheap to assert, and
           # the one failure here that would cost real money.
-          echo "— unsigned Paystack webhook is refused —"
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$SITE_URL/api/paystack/webhook" -H 'content-type: application/json' -d '{"event":"charge.success","data":{"reference":"forged"}}')
+          echo "— unsigned Squad webhook is refused —"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$SITE_URL/api/squad/webhook" -H 'content-type: application/json' -d '{"Event":"charge_successful","TransactionRef":"forged","Body":{"transaction_ref":"forged","amount":100,"transaction_status":"Success","currency":"NGN"}}')
           echo "forged webhook -> HTTP $code"; test "$code" = "401" -o "$code" = "400"
           # The ERP is read by the scheduled pull only. Its old inbound address
           # is gone, so nothing posted from outside can set stock.

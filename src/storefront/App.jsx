@@ -66,7 +66,7 @@ export default function App() {
   const [reconfirm, setReconfirm] = useState(false);
   // `area` is the delivery area picked at checkout (an id, OTHER_AREA, or "") —
   // asked for only in a city the house has zoned (src/lib/delivery.js).
-  const [co, setCo] = useState({ name: "", email: "", phone: "", address: "", area: "", fulfill: "delivery", pay: "paystack", promo: "" });
+  const [co, setCo] = useState({ name: "", email: "", phone: "", address: "", area: "", fulfill: "delivery", pay: "card", promo: "" });
   const [promoInfo, setPromoInfo] = useState(null); // { code, kind, value, scope: desc, freeShip } from validate
   const [promoMsg, setPromoMsg] = useState("");
   const [coErr, setCoErr] = useState("");
@@ -222,20 +222,21 @@ export default function App() {
     } catch { /* private windows simply never look like returning visitors */ }
   }, []);
 
-  // Back from Paystack: /?psorder=MR-xxxxx
+  // Back from the card gateway: /?sqorder=MR-xxxxx (Squad may add its own
+  // reference after it; that is ignored — the server knows the reference).
   //
   // The URL only says which order to ask about. Whether it was paid for is the
   // server's answer, checked against the gateway — a shopper who edits the
   // address bar gets an unpaid order, not a receipt.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const no = params.get("psorder");
+    const no = params.get("sqorder") || params.get("psorder");
     if (!no) return;
     window.history.replaceState(window.history.state, "", window.location.pathname);
     let stored = null;
     try { stored = JSON.parse(sessionStorage.getItem("mr-pending-order") || "null"); } catch {}
-    const base = stored && stored.no === no ? stored : { no, totalLabel: "", pay: "Paystack", payKey: "paystack", deliverTo: "", eta: "" };
-    api.get(`/api/paystack/verify?order=${encodeURIComponent(no)}`)
+    const base = stored && stored.no === no ? stored : { no, totalLabel: "", pay: "Card", payKey: "card", deliverTo: "", eta: "" };
+    api.get(`/api/squad/verify?order=${encodeURIComponent(no)}`)
       .then((r) => setPlaced({ ...base, paid: r.paid }))
       .catch(() => setPlaced({ ...base, paid: false }))
       .finally(() => {
@@ -445,7 +446,7 @@ export default function App() {
   const wishlist = useMemo(() => (cust ? custData.wishlist : guestWish), [cust, custData.wishlist, guestWish]);
   // Which payment methods the server will actually accept. Defaults to card
   // being available so the option doesn't flicker away on a slow bootstrap.
-  const payMethods = useMemo(() => (D && D.pay ? D.pay : { paystack: true, transfer: true, whatsapp: true }), [D]);
+  const payMethods = useMemo(() => (D && D.pay ? D.pay : { card: true, transfer: true, whatsapp: true }), [D]);
   const L = useMemo(() => locations.find((l) => l.id === city) || null, [locations, city]);
   const cityName = cap(city);
   // The city's delivery areas — empty where one fee covers the whole city.
@@ -750,7 +751,7 @@ export default function App() {
   // than letting the shopper reach the last step and be refused.
   useEffect(() => {
     if (payMethods[co.pay]) return;
-    const fallback = ["paystack", "transfer", "whatsapp"].find((m) => payMethods[m]);
+    const fallback = ["card", "transfer", "whatsapp"].find((m) => payMethods[m]);
     if (fallback) setCo((s) => ({ ...s, pay: fallback }));
   }, [payMethods, co.pay]);
 
@@ -967,7 +968,7 @@ export default function App() {
     if (!co.phone.trim()) return setCoErr("Enter your phone number.");
     if (co.fulfill === "delivery" && cc.shipPending) return setCoErr("Choose your delivery area.");
     if (co.fulfill === "delivery" && !co.address.trim()) return setCoErr("Enter a delivery address.");
-    if (co.pay === "paystack" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(co.email.trim()))
+    if (co.pay === "card" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(co.email.trim()))
       return setCoErr("Enter a valid email address for your receipt.");
     setCoErr("");
     setPlacing(true);
@@ -988,9 +989,9 @@ export default function App() {
         attribution: attributionForOrder(),
         adConsent: consent === "granted",
       });
-      if (r.paystackUrl) {
+      if (r.payUrl) {
         try { sessionStorage.setItem("mr-pending-order", JSON.stringify(r.order)); } catch {}
-        window.location.href = r.paystackUrl;
+        window.location.href = r.payUrl;
         return;
       }
       if (co.pay === "whatsapp" && settings.contactPhone) {
@@ -1023,7 +1024,7 @@ export default function App() {
   const payNow = useCallback(async (no, contact) => {
     try {
       const r = await api.post(`/api/orders/${encodeURIComponent(no)}/pay`, { contact });
-      if (r.paystackUrl) window.location.href = r.paystackUrl;
+      if (r.payUrl) window.location.href = r.payUrl;
     } catch (e) {
       setTrack((t) => ({ ...t, err: e.message }));
       setCoErr(e.message);

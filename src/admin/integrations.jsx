@@ -83,8 +83,10 @@ function PaymentsPanel({ pay, origin, ctx, reload }) {
 
       <Fold title="Setup & activity">
       <div style={{ background: "var(--surface-sunken)", borderRadius: "var(--radius-md)", padding: "12px 14px", fontSize: 12.5, color: "var(--mr-purple-800)", lineHeight: 1.8, marginBottom: 16 }}>
-        <div>Paystack webhook URL:</div>
-        <code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{origin}/api/paystack/webhook</code>
+        <div>Squad webhook URL <span style={{ color: "var(--text-muted)" }}>(Squad dashboard → Profile → API &amp; Webhook → Webhook URL)</span>:</div>
+        <code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{origin}/api/squad/webhook</code>
+        <div style={{ marginTop: 8 }}>Redirect / callback URL <span style={{ color: "var(--text-muted)" }}>(same page, optional — each checkout already sends its own)</span>:</div>
+        <code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{origin}/</code>
       </div>
       {(!pay || !pay.payments.length) && (
         <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>No payment activity yet.</div>

@@ -25,7 +25,7 @@ became possible mid-sprint when the bucket was created.
 | 3 | Dismissible promos for shoppers | ✅ | The announcement bar gained an ✕. Dismissal is keyed on the message itself, so the *next* promotion still shows rather than being suppressed by a dismissal of the last one. (The first-order pop-up already had one.) |
 | 4 | Customer password reset | ✅ | Request → single-use hashed token (1 hour) → choose a new password → signed straight in. The request endpoint answers identically for known and unknown addresses, so it can't be used to test who shops here. Asking for a new link kills any outstanding one. Only the token's hash is stored. Sends via Resend the moment the key exists; until then the link is recorded in Admin → Integrations rather than lost, so the house can help someone today. |
 | 5 | Images to R2 + responsive sizes | ✅ | Bytes now go to the `majesticroobee` bucket; `worker/media.js` reads R2 or D1 per row, so existing photos kept serving throughout and no stored URL changed. The admin's browser makes 200/400/800/1600px WebP copies at upload; `/images/<id>?w=` serves the narrowest that covers the request, rounding up so it stays sharp, and falling back to the original for anything uploaded before this existed. Admin → Integrations shows where the bytes live and moves the stragglers in batches. Measured: a 390px phone now pulls 1.4KB where it used to pull 11.2KB. |
-| 6 | Content-Security-Policy | ✅ | Written against the pixel domains actually in use, plus Google Fonts, Paystack and the storefront's own bundles. `object-src 'none'`, `base-uri 'self'`, `frame-ancestors 'self'`, `upgrade-insecure-requests`. Verified in a real browser on the storefront, shop, account and admin: zero violations, nothing blocked. |
+| 6 | Content-Security-Policy | ✅ | Written against the pixel domains actually in use, plus Google Fonts, Squad's checkout and the storefront's own bundles. `object-src 'none'`, `base-uri 'self'`, `frame-ancestors 'self'`, `upgrade-insecure-requests`. Verified in a real browser on the storefront, shop, account and admin: zero violations, nothing blocked. |
 | — | Tests | ✅ | `scripts/hardening.test.mjs` — 33 assertions covering promo windows (including the WAT boundary), throttle behaviour (lockout, clearing, spraying, bucket collision) and image width resolution (rounding, fallback, legacy, unknown). Gating the deploy alongside the fulfilment and payment suites. |
 
 **Verified end to end** against a local Worker on a freshly migrated database:
@@ -150,7 +150,7 @@ These cannot be done from the code, and several unblock work that is already bui
 | 2 | Add `RESEND_API_KEY` as a Worker secret | Seven built automations, **and** password-reset emails sending by themselves | 10 min |
 | 3 | Deploy the Cloudflare WAF managed ruleset + a rate-limiting rule | The outer security layer | 15 min, dashboard |
 | 4 | Claim the Search Console property and submit `/sitemap.xml` | Search visibility reporting | 15 min |
-| 5 | Add the live Paystack key when ready to take real money | Real card payments (test mode works today) | 5 min |
+| 5 | Add the live Squad key (`SQUAD_SECRET_KEY`) when ready to take real money | Real card payments (a `sandbox_sk_` key runs Squad's sandbox) | 5 min |
 | 6 | Decide: international selling in 2026, or not? | Sizes the Stripe + multi-currency project, or takes it off the list | A conversation |
 
 ---

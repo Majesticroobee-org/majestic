@@ -249,7 +249,7 @@ export function resolveDailyDeal({
  * The catalogue with the daily deal's price on it.
  *
  * Everything the storefront quotes — grid, product page, cart, order total,
- * Paystack amount — reads the variation's `ngn`, so overlaying it here once is
+ * card charge — reads the variation's `ngn`, so overlaying it here once is
  * what makes the offer real rather than a number painted on a card.
  */
 export function applyDailyDealPricing(products = [], deal = null) {

@@ -35,16 +35,25 @@ async function hmac(secret, msg) {
 
 // Signed session token carrying claims ({ uid, role, scope }).
 export async function issueToken(secret, claims = {}, ttlSeconds = 60 * 60 * 12) {
+  // No secret means every token would be signed with an empty key — anyone
+  // could mint one. Refuse instead.
+  if (!secret) throw new Error("ADMIN_TOKEN_SECRET is not set");
   const payload = b64url(te.encode(JSON.stringify({ ...claims, exp: Date.now() + ttlSeconds * 1000 })));
   return `${payload}.${await hmac(secret, payload)}`;
 }
 
 // Returns the claims object if valid, else null.
 export async function verifyToken(secret, token) {
-  if (!token) return null;
+  if (!secret || !token) return null;
   const [payload, sig] = token.split(".");
   if (!payload || !sig) return null;
-  if ((await hmac(secret, payload)) !== sig) return null;
+  const expected = await hmac(secret, payload);
+  // Constant-time: how long the comparison takes says nothing about how much
+  // of a forged signature was right.
+  if (typeof sig !== "string" || expected.length !== sig.length) return null;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ sig.charCodeAt(i);
+  if (diff !== 0) return null;
   try {
     const claims = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
     if (typeof claims.exp !== "number" || claims.exp <= Date.now()) return null;

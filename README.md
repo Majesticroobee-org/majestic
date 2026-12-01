@@ -2,7 +2,7 @@
 
 Full-stack ecommerce platform for Majestic Roobee (extrait perfumes, body mists & feminine care — Abuja · Lagos · Ibadan), built from the Claude Design handoff bundles:
 
-- **Storefront** (`/`) — home (a banner hero, the shelf tiles and a **daily deal** counting down beside them), shop with filters/search, the merchandising shelves (new arrivals, deals, best sellers, gift sets), categories (seven shelves with sub-categories under them, picked from the header rail), brands, stores, a wishlist, the journal (blog), reviews & testimonials, product detail with per-store availability, cart, guest checkout (Paystack / bank transfer / WhatsApp), order confirmation, guest order tracking, about, contact + live-chat concierge, lead-capture popup, live purchase notes, NGN/USD currency toggle, city-based store routing.
+- **Storefront** (`/`) — home (a banner hero, the shelf tiles and a **daily deal** counting down beside them), shop with filters/search, the merchandising shelves (new arrivals, deals, best sellers, gift sets), categories (seven shelves with sub-categories under them, picked from the header rail), brands, stores, a wishlist, the journal (blog), reviews & testimonials, product detail with per-store availability, cart, guest checkout (card via Squad / bank transfer / WhatsApp), order confirmation, guest order tracking, about, contact + live-chat concierge, lead-capture popup, live purchase notes, NGN/USD currency toggle, city-based store routing.
 - **Admin** (`/admin/`) — passphrase login, dashboard (revenue KPIs, 14-day chart, revenue by location, top products, recent orders with status updates, completed vs abandoned checkouts), inventory per store with steppers & restock, product catalogue with draft/live toggle and "add product", collections, categories & sub-categories, deals, **daily deals** (a scheduled countdown offer whose price is the price charged), the blog, reviews & testimonials, sales & promo codes, notifications/campaign composer with live previews (popup, banner, email, push), customer-service inbox with threads & canned replies, and store/content settings that drive the storefront.
 
 ## Stack
@@ -12,7 +12,7 @@ Full-stack ecommerce platform for Majestic Roobee (extrait perfumes, body mists 
 | Hosting & API | **Cloudflare Workers** (one Worker: static assets + JSON API via [Hono](https://hono.dev)) |
 | Database | **Cloudflare D1** (SQLite) — products, variants, per-store stock, orders + timelines, promos, campaigns, inquiries, leads, abandoned checkouts, settings |
 | Frontend | React 18 + Vite (two SPA entries: storefront and admin) |
-| Payments | Paystack (server-side init + verify + signed webhook), with bank-transfer and WhatsApp fallbacks |
+| Payments | Squad (server-side initiate + verify + signed webhook, verified again with Squad), with bank-transfer and WhatsApp fallbacks |
 
 ## Local development
 
@@ -38,7 +38,8 @@ Required repository secrets (*Settings → Secrets and variables → Actions*):
 | `ADMIN_PASSWORD` | Admin portal login passphrase |
 | `ADMIN_TOKEN_SECRET` | Random string that signs admin session tokens |
 | `CLOUDFLARE_ACCOUNT_ID` | Only needed if the token can see multiple accounts |
-| `PAYSTACK_SECRET_KEY` | Enables card payment — see below |
+| `SQUAD_SECRET_KEY` | Enables card payment through Squad — see **Card payments — Squad** below |
+| `STAFF_EMAILS` | Comma-separated owner email addresses that may sign in to the admin with an emailed code, as a super admin — see **Staff sign-in** below |
 | `ERP_API_KEY` / `ERP_API_SECRET` | Enables the ERP pull — see below |
 | `META_CAPI_TOKEN` | Lets the server report purchases to Meta (Conversions API), alongside the pixel — Events Manager → your pixel → Settings → Generate access token. The Pixel ID itself goes in Admin → Settings → Analytics |
 | `RESEND_API_KEY` | Sends email (order updates, password resets, alerts) through Resend — see below |
@@ -75,7 +76,7 @@ this repository is public.
    look the new site over.
 4. **Switch over.** Run the migration once more, with *replace* ticked, so
    orders placed in the meantime come across. Then straight away: re-point the
-   Paystack webhook at the new address, and in the **old** account
+   Squad webhook at the new address, and in the **old** account
    remove the `majestic-roobee` Worker's cron trigger (Settings → Triggers) or
    delete the Worker. Left running, its 15-minute job keeps pulling from ERPRev
    and sending automation emails from the old database alongside the new site.
@@ -95,69 +96,88 @@ it). Once the domain is on the Cloudflare account:
 2. **Tell the shop its address.** Admin → Settings → *The shop's web address* →
    `https://majesticroobee.shop`. Abandoned-cart links, the email letterhead's
    logo and links, and the sitemap read it.
-3. **Re-point the Paystack webhook** at the new address
-   (`/api/paystack/webhook`). Admin → Integrations shows the URL to copy.
+3. **Point the Squad webhook** at the new address
+   (`/api/squad/webhook`). Admin → Integrations shows the URL to copy.
 4. **Email.** Verify `majesticroobee.shop` in resend.com → Domains (add the DNS
    records it lists, in Cloudflare) and set `RESEND_FROM` to an address on it,
    e.g. `Majestic Roobee <hello@majesticroobee.shop>`.
 
-## Paystack
+## Card payments — Squad
 
-The integration uses Paystack's **redirect** flow, so there is only ever one
-credential to hold: the **secret key**. No public key is needed, and none is
-shipped to the browser.
+Card, bank, USSD and transfer payments go through **Squad** (squadco.com, by
+GTCO/HabariPay), using its **redirect** flow: the server opens a checkout, the
+shopper pays on Squad's page, and the order is settled server-side. There is
+only one credential to hold, the **secret key**. The public key is not used,
+and nothing secret is shipped to the browser.
+
+> This repository is **public**. The key goes in GitHub Secrets or in
+> Cloudflare — never in a file in the repo.
 
 ### Where the key goes
 
 | Environment | Where | How |
 | --- | --- | --- |
-| **Production** | GitHub → *Settings → Secrets and variables → Actions* | Add `PAYSTACK_SECRET_KEY`. The deploy workflow pushes it to the Worker on the next run. |
-| **Production, without a deploy** | Cloudflare | `npx wrangler secret put PAYSTACK_SECRET_KEY` |
-| **Local** | `.dev.vars` (gitignored) | `PAYSTACK_SECRET_KEY=sk_test_…` |
+| **Production** | GitHub → *Settings → Secrets and variables → Actions → New repository secret* | Name `SQUAD_SECRET_KEY`, value the secret key. The deploy workflow pushes it to the Worker on its next run (*Actions → Deploy to Cloudflare → Run workflow*, or any push to `main`). |
+| **Production, without a deploy** | Cloudflare dashboard → Workers & Pages → `majestic` → Settings → Variables and Secrets → **Add → Secret** | Name `SQUAD_SECRET_KEY`. Takes effect immediately. (Or `npx wrangler secret put SQUAD_SECRET_KEY`.) |
+| **Local** | `.dev.vars` (gitignored) | `SQUAD_SECRET_KEY=sandbox_sk_…` |
 
-Use the **test** key (`sk_test_…`) from *Paystack Dashboard → Settings → API Keys
-& Webhooks* until you have made a full test purchase. Swap in the live key
-(`sk_live_…`) only when you want real cards charged.
+The key decides the environment: a **sandbox** key (`sandbox_sk_…`, from
+sandbox.squadco.com) talks to Squad's sandbox automatically; any other key is
+treated as **live** (api-d.squadco.com). There is no separate switch.
 
-### The webhook
+### What to paste into Squad
 
-Point Paystack at:
+Squad dashboard → **Profile → API & Webhook**:
 
-```
-https://<your-domain>/api/paystack/webhook
-```
+| Squad field | Value |
+| --- | --- |
+| **Webhook URL** | `https://majesticroobee.shop/api/squad/webhook` |
+| **Redirect / callback URL** (optional) | `https://majesticroobee.shop/` — every checkout also sends its own callback, `https://majesticroobee.shop/?sqorder=<order number>`, which takes precedence |
 
-Set it in the same dashboard panel as the keys. This is the leg that arrives
-even when the shopper closes the tab on their bank's 3-D Secure page, so
-payment still settles. It is signature-verified; unsigned requests are refused.
+Do it in the sandbox dashboard with the sandbox key first, and again in the
+live dashboard when you switch to the live key. *Admin → Integrations →
+Payments* shows both URLs for whatever address the admin is open on.
 
 ### Checking it worked
 
 *Admin → Integrations* shows a **Payments** panel: whether a key is present,
-whether it is a test or live key, the webhook URL to copy, and a log of every
-exchange with Paystack — including charges that were **refused** for the wrong
-amount. If the panel says "Not connected", the card option is hidden at
+whether it is a sandbox or live key, the URLs to paste into Squad, and a log of
+every exchange with Squad — including charges that were **refused** for the
+wrong amount. If the panel says "Not connected", the card option is hidden at
 checkout entirely rather than failing at the last step.
 
 ### What the server guarantees
 
-- An order is marked paid only when Paystack confirms a successful charge for
-  the **exact amount and currency** this server initialized. A charge for a
-  different amount is logged as a mismatch and settles nothing.
-- The redirect leg and the webhook race by design; settlement is idempotent, so
-  whichever arrives second changes nothing and does not re-send the
-  post-purchase email.
+- An order is marked paid only when **Squad's verify endpoint**, called by the
+  server with the secret key, confirms a successful charge for the **exact
+  amount and currency** this server initiated. A charge for a different amount
+  is logged as a mismatch and settles nothing.
+- The webhook is signature-checked (`x-squad-encrypted-body`, HMAC-SHA512 with
+  the secret key) and unsigned calls are refused — and even a signed webhook is
+  treated only as a prompt to ask the verify endpoint. So a webhook can never
+  settle an order on its own say-so.
+- The redirect leg, the webhook and the sweep race by design; settlement is
+  idempotent, so whichever arrives second changes nothing and does not re-send
+  the post-purchase email.
 - An unpaid card order holds its stock for 45 minutes, then the cron releases it
-  — after re-checking with Paystack, so an order paid at the last second is
+  — after re-checking with Squad, so an order paid at the last second is
   rescued rather than cancelled.
-- Card orders require a valid email address, because that is what a Paystack
-  transaction is keyed to.
+- Card orders require a valid email address, because that is what a Squad
+  transaction is keyed to. The shop absorbs Squad's fee (`pass_charge: false`):
+  the shopper pays the price they saw.
+- Orders placed while the shop used Paystack keep their `Paystack` label and
+  are still treated as card orders in reports.
 
-### Test cards
+### Testing locally without Squad
 
-Paystack's test cards work with a `sk_test_` key — see
-<https://paystack.com/docs/payments/test-payments/>. The standard success card
-is `4084 0840 8408 4081`, any future expiry, any CVV, OTP `123456`.
+`scripts/squad-stub.mjs` speaks Squad's initiate and verify endpoints and fires
+a signed webhook, so the full checkout round trip runs offline:
+
+```bash
+node scripts/squad-stub.mjs &
+# .dev.vars: SQUAD_SECRET_KEY=sandbox_sk_stub  SQUAD_API_BASE=http://127.0.0.1:9999
+npm run dev:worker
+```
 
 ## How the ecommerce logic works
 
@@ -166,7 +186,7 @@ is `4084 0840 8408 4081`, any future expiry, any CVV, OTP `123456`.
 - **Store routing** — an order is fulfilled from the shopper's city store when it holds every item; otherwise it routes to the nearest store holding the full order (cross-city ETA/fee applies). Stock is reserved (decremented) at the fulfilling store when the order is placed.
 - **Pricing** — totals are always recomputed server-side: subtotal, promo discount (scoped: storewide / fragrances / gift packages / feminine care; % off, ₦ off, or free delivery), delivery fee by the area the shopper is in (see **Delivery by area** below), click-&-collect is free.
 - **Delivery by area** — *Admin → Delivery*. A city can be one flat fee (the store's standard fee), or zoned: its areas grouped into fee bands — e.g. *Central ₦2,000: Wuse, Garki, Maitama* and *Outskirts ₦4,000: Karu, Nyanya, Kubwa* — and the checkout asks the shopper for their area from a dropdown that shows each area's price. The area decides the zone; the zone sets the fee, the delivery time, and its free-delivery line (follow the shop-wide rule, never free, or free over its own amount). An area sits in one zone at a time — adding it to another zone moves it. "Somewhere else in <city>" is offered at the standard fee unless the house switches it off. A parcel sent from another city's store pays the cross-city rate wherever it is going. A store manager prices their own city; a super admin prices any. The server reprices from the area on every quote and order (`src/lib/delivery.js` holds the rules, shared with the storefront's preview), and each order keeps the area and zone it was priced at. A city with no live zones shows no area picker and charges exactly what it did before.
-- **Payment states** — orders are created `pending` and only marked `paid` after server-side Paystack verification (redirect verify + signed webhook) or manual confirmation.
+- **Payment states** — orders are created `pending` and only marked `paid` after server-side verification with Squad (redirect verify + signed webhook, both confirmed against Squad's verify endpoint) or manual confirmation.
 - **Tracking** — guests track with order number + the phone/email used at checkout; timelines update as the admin moves order status.
 - **Ratings** — the stars on every product come only from buyers (`worker/reviews.js`). Three days after an order is marked *Delivered* or *Collected* (or ten days after payment, for an order nobody marks), the cron emails the buyer once with five tappable stars beside each item; a tap opens `/review/<token>` with that rating chosen. The token is the permission, so no sign-in is needed and nobody can rate what they didn't buy. Reviews publish straight away (*Admin → Ratings* can hide, answer, or hold written reviews for approval) and feed the card stars, the product page's Customer Reviews, the `AggregateRating` search sees, and the **Top Rated** shelf — which is ordered by a Bayesian average and never padded. The email needs a provider (Resend) and the shop's web address in Settings; until then it waits in the outbox like every other automation.
 - **Admin ↔ storefront sync** — settings, store details, promos, stock, drafts, and banner campaigns all live in D1, so admin edits are immediately visible to shoppers.
@@ -234,7 +254,7 @@ cheapest thing its scope covers.
 
 | Route | When | Where |
 | --- | --- | --- |
-| Earned | An order is **paid for** — a Paystack settlement or a transfer a manager confirms | `markPaid()` → `issueEarnedReward()` |
+| Earned | An order is **paid for** — a Squad settlement or a transfer a manager confirms | `markPaid()` → `issueEarnedReward()` |
 | Issued | A giveaway, an apology, an influencer — one code or up to 200 at a time | Admin → Rewards |
 
 Earning runs off settings, not code, so the rule changes without a deploy:
@@ -559,7 +579,7 @@ Behaviour worth knowing:
 ```
 migrations/        D1 schema + seed
 worker/            Hono API (shop.js public, admin.js authed, util.js helpers,
-                   rewards.js reward codes, payments.js Paystack settlement,
+                   rewards.js reward codes, payments.js Squad settlement,
                    erp.js the ERP pull engine,
                    erp-adapters.js the per-ERP transports)
 src/ds/            Design system (tokens + components ported from the handoff)

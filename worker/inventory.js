@@ -115,7 +115,7 @@ async function unitsByVariantStore(db, days) {
        FROM order_items i JOIN orders o ON o.no = i.order_no
       WHERE i.variant_id IS NOT NULL
         AND o.status <> 'Cancelled'
-        AND (o.pay_status = 'paid' OR o.pay <> 'Paystack')
+        AND (o.pay_status = 'paid' OR o.pay NOT IN ('Card (Squad)','Paystack'))
         AND date(o.placed_at) >= ?
       GROUP BY i.variant_id, loc`
   ).bind(daysBefore(days)).all()).results;
