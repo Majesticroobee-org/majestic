@@ -12,7 +12,7 @@ import { overview as insightOverview, segmentCounts, segmentRows, soldOutDemand,
 import { channelOf } from "./attribution.js";
 import { purchaseEvent, postEvents } from "./meta.js";
 import { rebuildAffinity } from "./affinity.js";
-import { markPaidManually, releaseExpiredOrders, squadMode, isCardOrder, releaseStock, retakeStock } from "./payments.js";
+import { markPaidManually, releaseExpiredOrders, squadMode, isCardOrder, releaseStock, retakeStock, testSquad } from "./payments.js";
 import { releaseReward } from "./rewards.js";
 import { clientIp, loginBuckets, checkThrottle, recordFailure, clearFailures, lockedMessage } from "./ratelimit.js";
 import { parseEmbed, embedUrlFor, dealIsLive, pickDailyDeal, resolveDailyDeal } from "./merch.js";
@@ -2452,7 +2452,6 @@ admin.get("/events", requireSuper, async (c) => {
 // is otherwise invisible from inside the app.
 admin.get("/payments", requireSuper, async (c) => {
   const mode = squadMode(c.env);
-  const key = c.env.SQUAD_SECRET_KEY || "";
   const rows = (await c.env.DB.prepare(
     `SELECT p.id, p.order_no, p.reference, p.amount, p.currency, p.status, p.channel, p.source, p.detail, p.at,
             o.total AS order_total, o.customer
@@ -2463,7 +2462,7 @@ admin.get("/payments", requireSuper, async (c) => {
     "SELECT COUNT(*) AS n FROM orders WHERE pay_status IN ('pending','failed') AND status <> 'Cancelled'"
   ).first();
   return c.json({
-    gateway: { provider: "squad", mode, configured: !!key },
+    gateway: { provider: "squad", mode, configured: mode !== "off" },
     webhookPath: "/api/squad/webhook",
     callbackPath: "/",
     unpaidOrders: unpaid ? unpaid.n : 0,
@@ -2477,6 +2476,9 @@ admin.get("/payments", requireSuper, async (c) => {
 // useful when a shopper is on the phone asking why the last bottle shows as out
 // of stock, and it makes the sweep observable instead of something that only
 // ever happens on a timer.
+// Check the Squad key without placing an order (worker/payments.js testSquad).
+admin.post("/payments/test", requireSuper, async (c) => c.json(await testSquad(c.env)));
+
 admin.post("/payments/sweep", requireSuper, async (c) => {
   return c.json(await releaseExpiredOrders(c.env));
 });
