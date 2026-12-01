@@ -95,6 +95,9 @@ export function SignupOffer({ ctx, mobile = false, onDone }) {
   }
 
   const name = firstOf(f.name);
+  // The gift's qualifying spend, when the house has set one (Admin → Rewards).
+  const minSpend = parseInt(((ctx.D && ctx.D.settings) || {}).signupPerkMinSpend, 10) || 0;
+  const onOrder = minSpend > 0 ? ` of ${ctx.fmt ? ctx.fmt(minSpend) : `₦${minSpend.toLocaleString("en-US")}`} or more` : "";
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14, textAlign: "left" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
@@ -106,7 +109,7 @@ export function SignupOffer({ ctx, mobile = false, onDone }) {
         </h2>
       </div>
       <p style={{ fontSize: 14.5, lineHeight: 1.55, color: "var(--text-body)", margin: 0 }}>
-        Your <strong style={{ fontWeight: 600 }}>two free perfumes</strong> will be added to your next order — just check out with the same email or phone.
+        Your <strong style={{ fontWeight: 600 }}>two free perfumes</strong> will be added to your next order{onOrder} — just check out with the same email or phone.
         {f.optIn ? " You'll be first to hear about every promo." : ""}
       </p>
 

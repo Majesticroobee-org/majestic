@@ -17,6 +17,7 @@
 // The arithmetic is here as pure functions so the tests can hold it to account
 // without a database.
 
+import { edgeCached } from "./edge-cache.js";
 import { Hono } from "hono";
 import { getSettings } from "./util.js";
 import { firstName } from "./merch.js";
@@ -222,7 +223,10 @@ export const reviews = new Hono();
 
 // A product's reviews, newest first, with the summary the product page draws
 // its bars from. Paged, because the catalogue payload carries only the average.
-reviews.get("/products/:id/reviews", async (c) => {
+// Public and the same for everyone, so an edge copy a minute old is fine — a
+// review that has just been approved shows up within the minute.
+reviews.get("/products/:id/reviews", (c) => edgeCached(c, 60, () => productReviews(c)));
+async function productReviews(c) {
   const db = c.env.DB;
   const id = c.req.param("id");
   const limit = Math.max(1, Math.min(50, parseInt(c.req.query("limit"), 10) || 6));
@@ -237,7 +241,7 @@ reviews.get("/products/:id/reviews", async (c) => {
     `SELECT * FROM product_reviews WHERE product_id=? AND status='published' ORDER BY ${sort}, id DESC LIMIT ? OFFSET ?`
   ).bind(id, limit, offset).all()).results;
   return c.json({ summary: { avg, count, dist: distribution(dist) }, reviews: rows.map(reviewOut), more: offset + rows.length < count });
-});
+}
 
 async function requestFor(db, token) {
   const t = String(token || "").trim();

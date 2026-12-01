@@ -14,8 +14,19 @@ import { resolveMedia, readMedia } from "./media.js";
 import { getSettings } from "./util.js";
 import { runErpPull } from "./erp.js";
 import { isShellPath, serveShell } from "./seo.js";
+import { rateLimit } from "./abuse.js";
 
 const app = new Hono();
+
+// Every API answer: never sniffed as anything but what it says it is, never
+// framed, HTTPS only. (Storefront pages carry these from public/_headers.)
+app.use("/api/*", async (c, next) => {
+  await next();
+  c.header("x-content-type-options", "nosniff");
+  c.header("x-frame-options", "DENY");
+  c.header("strict-transport-security", "max-age=31536000; includeSubDomains");
+});
+app.use("/api/*", rateLimit);
 
 app.route("/api", shop);
 app.route("/api", reviews);

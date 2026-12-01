@@ -12,7 +12,8 @@ import { overview as insightOverview, segmentCounts, segmentRows, soldOutDemand,
 import { channelOf } from "./attribution.js";
 import { purchaseEvent, postEvents } from "./meta.js";
 import { rebuildAffinity } from "./affinity.js";
-import { markPaidManually, releaseExpiredOrders } from "./payments.js";
+import { markPaidManually, releaseExpiredOrders, squadMode, isCardOrder, releaseStock, retakeStock } from "./payments.js";
+import { releaseReward } from "./rewards.js";
 import { clientIp, loginBuckets, checkThrottle, recordFailure, clearFailures, lockedMessage } from "./ratelimit.js";
 import { parseEmbed, embedUrlFor, dealIsLive, pickDailyDeal, resolveDailyDeal } from "./merch.js";
 import { putMedia, migrateToR2 } from "./media.js";
@@ -23,6 +24,7 @@ import { emailConfig, sendEmail } from "./email.js";
 import { mountAdminReviews } from "./reviews.js";
 import { releaseSignupPerk } from "./signup.js";
 import { loadZones, cleanZone, setZoneAreas } from "./delivery.js";
+import { requestCode, verifyCode, emailSignInAvailable, cleanEmail } from "./staff-login.js";
 
 const randHex = (n = 24) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -97,12 +99,30 @@ admin.post("/login", async (c) => {
   return c.json({ error: "Wrong password." }, 401);
 });
 
+// Sign in with a code emailed to an authorised address (worker/staff-login.js).
+// `options` tells the sign-in page whether to offer it — only whether email is
+// connected, nothing about who is authorised.
+admin.get("/login/options", (c) => c.json({ emailCode: emailSignInAvailable(c.env) }, 200, { "cache-control": "no-store" }));
+admin.post("/login/code", (c) => requestCode(c));
+admin.post("/login/code/verify", (c) => verifyCode(c));
+
+const PUBLIC_PATHS = new Set(["/api/admin/login", "/api/admin/login/options", "/api/admin/login/code", "/api/admin/login/code/verify"]);
+
 admin.use("*", async (c, next) => {
-  if (c.req.path.endsWith("/login")) return next();
+  if (PUBLIC_PATHS.has(c.req.path)) return next();
   const auth = c.req.header("authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   const claims = await verifyToken(c.env.ADMIN_TOKEN_SECRET, token);
   if (!claims || claims.typ !== "admin") return c.json({ error: "Unauthorized" }, 401);
+  // A named account is re-read on every request, so switching someone off in
+  // Team takes effect at once rather than when their 12-hour session lapses,
+  // and a role or store change applies to the session already open.
+  if (claims.uid) {
+    const u = await c.env.DB.prepare("SELECT role, scope, active FROM admin_users WHERE id=?").bind(claims.uid).first();
+    if (!u || !u.active) return c.json({ error: "Unauthorized" }, 401);
+    claims.role = u.role;
+    claims.scope = u.scope || null;
+  }
   c.set("admin", claims);
   return next();
 });
@@ -126,10 +146,13 @@ function effectiveScope(c, requested) {
 // ---- Current account (self-service) ----
 admin.get("/me", async (c) => {
   const a = c.get("admin");
-  if (a.uid === 0) return c.json({ id: 0, username: "master", name: "Master", role: "super", scope: null, mustChange: false, totpEnabled: false, master: true });
-  const u = await c.env.DB.prepare("SELECT id, username, name, role, scope, must_change, totp_enabled FROM admin_users WHERE id=?").bind(a.uid).first();
+  if (a.uid === 0) return c.json({ id: 0, username: "master", name: a.email || "Master", email: a.email || "", role: "super", scope: null, mustChange: false, totpEnabled: false, master: true });
+  const u = await c.env.DB.prepare("SELECT id, username, name, email, role, scope, must_change, totp_enabled FROM admin_users WHERE id=?").bind(a.uid).first();
   if (!u) return c.json({ error: "Account not found." }, 404);
-  return c.json({ id: u.id, username: u.username, name: u.name, role: u.role, scope: u.scope, mustChange: !!u.must_change, totpEnabled: !!u.totp_enabled });
+  // Signed in by emailed code, there is no issued passphrase to replace — and
+  // no "current password" they could type to replace it.
+  const mustChange = a.via === "code" ? false : !!u.must_change;
+  return c.json({ id: u.id, username: u.username, name: u.name, email: u.email || "", role: u.role, scope: u.scope, mustChange, totpEnabled: !!u.totp_enabled });
 });
 
 admin.post("/account/password", async (c) => {
@@ -173,14 +196,18 @@ admin.post("/account/totp/disable", async (c) => {
 
 // ---- Staff management (super only) ----
 admin.get("/users", requireSuper, async (c) => {
-  const rows = (await c.env.DB.prepare("SELECT id, username, name, role, scope, must_change, totp_enabled, active, created_at, last_login FROM admin_users ORDER BY created_at").all()).results;
+  const rows = (await c.env.DB.prepare("SELECT id, username, name, email, role, scope, must_change, totp_enabled, active, created_at, last_login FROM admin_users ORDER BY created_at").all()).results;
   return c.json({ users: rows.map((u) => ({ ...u, must_change: !!u.must_change, totp_enabled: !!u.totp_enabled, active: !!u.active })) });
 });
 
 admin.post("/users", requireSuper, async (c) => {
-  const { username, name, role, scope } = await c.req.json();
+  const { username, name, role, scope, email: rawEmail } = await c.req.json();
   const uname = String(username || "").trim().toLowerCase().replace(/\s+/g, "");
   if (!uname || !name) return c.json({ error: "A username and a name are required." }, 400);
+  if (!/^[a-z0-9._-]{2,40}$/.test(uname)) return c.json({ error: "Usernames are 2–40 letters, digits, dots, dashes or underscores." }, 400);
+  const email = cleanEmail(rawEmail);
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "That email address doesn't look right." }, 400);
+  if (email && (await c.env.DB.prepare("SELECT id FROM admin_users WHERE email=?").bind(email).first())) return c.json({ error: "Another account already uses that email." }, 400);
   if (!["super", "manager"].includes(role)) return c.json({ error: "Pick a role." }, 400);
   if (role === "manager" && !(await locationIds(c.env.DB)).includes(scope)) return c.json({ error: "Managers need a store." }, 400);
   const exists = await c.env.DB.prepare("SELECT id FROM admin_users WHERE username=?").bind(uname).first();
@@ -189,8 +216,8 @@ admin.post("/users", requireSuper, async (c) => {
   const { salt, hash } = await hashPassword(passphrase);
   const by = c.get("admin");
   await c.env.DB.prepare(
-    "INSERT INTO admin_users (username, name, role, scope, pass_hash, pass_salt, must_change, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, ?)"
-  ).bind(uname, name.trim(), role, role === "manager" ? scope : null, hash, salt, by.master ? "master" : String(by.uid)).run();
+    "INSERT INTO admin_users (username, name, email, role, scope, pass_hash, pass_salt, must_change, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)"
+  ).bind(uname, String(name).trim().slice(0, 80), email || null, role, role === "manager" ? scope : null, hash, salt, by.master ? "master" : String(by.uid)).run();
   // Passphrase is returned exactly once — the super admin passes it to the employee.
   return c.json({ ok: true, username: uname, passphrase });
 });
@@ -207,8 +234,19 @@ admin.post("/users/:id/reset", requireSuper, async (c) => {
 
 admin.patch("/users/:id", requireSuper, async (c) => {
   const id = parseInt(c.req.param("id"), 10);
-  const { active } = await c.req.json();
-  await c.env.DB.prepare("UPDATE admin_users SET active=? WHERE id=?").bind(active ? 1 : 0, id).run();
+  const body = await c.req.json();
+  const db = c.env.DB;
+  if (!(await db.prepare("SELECT id FROM admin_users WHERE id=?").bind(id).first())) return c.json({ error: "No such user." }, 404);
+  // A super admin can't switch off the account they are signed in with — that
+  // is how a shop ends up with nobody able to sign in.
+  if ("active" in body && !body.active && c.get("admin").uid === id) return c.json({ error: "You can't switch off your own account." }, 400);
+  if ("active" in body) await db.prepare("UPDATE admin_users SET active=? WHERE id=?").bind(body.active ? 1 : 0, id).run();
+  if ("email" in body) {
+    const email = cleanEmail(body.email);
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "That email address doesn't look right." }, 400);
+    if (email && (await db.prepare("SELECT id FROM admin_users WHERE email=? AND id<>?").bind(email, id).first())) return c.json({ error: "Another account already uses that email." }, 400);
+    await db.prepare("UPDATE admin_users SET email=? WHERE id=?").bind(email || null, id).run();
+  }
   return c.json({ ok: true });
 });
 
@@ -715,6 +753,8 @@ admin.patch("/stock", async (c) => {
     ? await db.prepare("SELECT id FROM variants WHERE id=?").bind(parseInt(variantId, 10)).first()
     : await db.prepare("SELECT id FROM variants WHERE product_id=? AND size=?").bind(productId, size).first();
   if (!v || !(await locationIds(db)).includes(location)) return c.json({ error: "Unknown variant." }, 400);
+  const me = c.get("admin");
+  if (me.role !== "super" && location !== me.scope) return c.json({ error: "You can only change your own store's stock." }, 403);
   const before = await db.prepare("SELECT qty FROM stock WHERE variant_id=? AND location_id=?").bind(v.id, location).first();
   await db.prepare(
     `INSERT INTO stock (variant_id, location_id, qty) VALUES (?, ?, MAX(0, ?))
@@ -760,6 +800,9 @@ admin.post("/promos", async (c) => {
   const cleanCode = String(code || "").toUpperCase().replace(/\s/g, "");
   const v = parseInt(value, 10) || 0;
   if (!cleanCode || (!v && kind !== "ship")) return c.json({ error: "A code and a value make a sale." }, 400);
+  if (!["pct", "amt", "ship"].includes(kind || "pct")) return c.json({ error: "Pick what the code takes off." }, 400);
+  // More than 100% off would make an order's total negative.
+  if (v < 0 || ((kind || "pct") === "pct" && v > 100)) return c.json({ error: "A percentage is between 1 and 100." }, 400);
   const startsAt = isoDate(starts);
   const endsAt = isoDate(ends);
   if (startsAt && endsAt && endsAt < startsAt) return c.json({ error: "That sale would end before it starts." }, 400);
@@ -1010,11 +1053,32 @@ admin.patch("/orders/:no", async (c) => {
   if (!ORDER_STATUSES.includes(status)) return c.json({ error: "Bad status." }, 400);
   const no = c.req.param("no");
   const db = c.env.DB;
-  await db.prepare("UPDATE orders SET status=? WHERE no=?").bind(status, no).run();
+  const order = await db.prepare("SELECT * FROM orders WHERE no=?").bind(no).first();
+  if (!order) return c.json({ error: "Order not found." }, 404);
+  // A store manager runs their own store's orders: the ones it fulfils, or
+  // sends a parcel of.
+  const me = c.get("admin");
+  if (me.role !== "super") {
+    const mine = order.fulfilled_from === me.scope ||
+      (await db.prepare("SELECT 1 FROM order_shipments WHERE order_no=? AND location_id=?").bind(no, me.scope).first());
+    if (!mine) return c.json({ error: "That order belongs to another store." }, 403);
+  }
+  // Any decision about the order takes it off the unpaid-hold clock, so the
+  // sweep never cancels something staff are already handling.
+  await db.prepare("UPDATE orders SET status=?, pay_expires_at=CASE WHEN pay_status='paid' THEN pay_expires_at ELSE NULL END WHERE no=?").bind(status, no).run();
   // The first time it reaches the shopper is when the review email's clock
   // starts (worker/reviews.js).
-  // A cancelled order hands its sign-up gift back for the shopper's next one.
-  if (status === "Cancelled") await releaseSignupPerk(db, no);
+  if (status === "Cancelled" && order.status !== "Cancelled") {
+    // Cancelled before it left the building: the bottles go back on the shelf,
+    // and the sign-up gift and any reward code wait for the shopper's next
+    // order. Each is guarded, so a second cancel moves nothing.
+    if (!["In transit", "Delivered", "Collected"].includes(order.status)) await releaseStock(db, no);
+    await releaseSignupPerk(db, no);
+    if (order.reward_code) await releaseReward(db, order.reward_code, no);
+  } else if (order.status === "Cancelled" && status !== "Cancelled") {
+    // Brought back: take the stock again.
+    await retakeStock(db, no);
+  }
   if (status === "Delivered" || status === "Collected") {
     await db.prepare("UPDATE orders SET delivered_at = COALESCE(delivered_at, datetime('now')) WHERE no=?").bind(no).run();
   }
@@ -1051,6 +1115,24 @@ admin.get("/settings", async (c) => {
   const locations = (await allLocations(db)).map(locationOut);
   return c.json({ settings, locations });
 });
+
+// Settings only a super admin may change: where money goes (bank details,
+// rewards, the sign-up gift, prices and delivery fees for every store), where
+// customers are sent (the site address, the contact phone WhatsApp orders go
+// to, the booking page), what runs on every page (analytics and ad tags), and
+// the ERP link — whose address is where the ERP credentials are sent.
+const SUPER_ONLY_SETTINGS = new Set([
+  "bankDetails", "siteUrl", "contactPhone", "contactEmail", "ngnPerUsd",
+  "crossCityShipNGN", "crossCityEta", "freeShipAbujaOver", "freeShipCity",
+  "ga4Id", "metaPixelId", "tiktokPixelId", "googleAdsId", "googleAdsPurchaseLabel", "clarityId", "gscVerification",
+  "insightsOn", "insightsRetainDays", "nudgeCode",
+  "signupPerk", "signupPerkOn", "signupPerkMinSpend",
+  "rewardsOn", "rewardEarnKind", "rewardEarnValue", "rewardEarnMinSpend", "rewardEarnScope", "rewardEarnExpiryDays", "rewardCodePrefix",
+  "consultCalendlyUrl",
+  "erpVendor", "erpOn", "erpBaseUrl", "erpAuthStyle", "erpPageStyle", "erpPaths", "erpFields", "erpEnvelopeKey", "erpCursorKey",
+  "erpPingPath", "erpPageSize", "erpPriceList", "erpPublish", "erpDefaultCat", "erpGroupUnits", "erpDefaultShop", "erpImportNew",
+  "erpEmptyGuardPct", "erpSyncEveryMins",
+]);
 
 admin.put("/settings", async (c) => {
   const { settings, locations } = await c.req.json();
@@ -1107,7 +1189,7 @@ admin.put("/settings", async (c) => {
     // written reviews wait for approval, and when buyers are asked.
     "reviewsOn", "reviewsModerate", "reviewRequestDays", "reviewFallbackDays", "reviewMaxAgeDays",
     // The sign-up pop-up's gift — what it is called, and whether it is offered.
-    "signupPerk", "signupPerkOn",
+    "signupPerk", "signupPerkOn", "signupPerkMinSpend",
     // The ERP link. The credentials are Worker secrets and are not here; these
     // are the settings that say which ERP, where it is, how to read it, and
     // how brave the connector is allowed to be. Which ERP is a *setting*
@@ -1131,13 +1213,25 @@ admin.put("/settings", async (c) => {
     "rewardsOn", "rewardEarnKind", "rewardEarnValue", "rewardEarnMinSpend", "rewardEarnScope",
     "rewardEarnExpiryDays", "rewardCodePrefix",
   ];
+  // A store manager edits the shop's words and pictures. What moves money,
+  // points customers or credentials somewhere, or changes prices for every
+  // store is the owners' alone — those keys are dropped from a manager's save
+  // rather than refused, because the Settings screen sends the whole form back.
+  const me = c.get("admin");
+  const isSuper = me.role === "super";
   const patch = {};
-  for (const k of allowed) if (settings && settings[k] !== undefined) patch[k] = settings[k];
+  for (const k of allowed) {
+    if (!settings || settings[k] === undefined) continue;
+    if (!isSuper && SUPER_ONLY_SETTINGS.has(k)) continue;
+    patch[k] = settings[k];
+  }
   const next = await putSettings(db, patch);
   if (Array.isArray(locations)) {
     const known = (await allLocations(db)).map((l) => l.id);
     await db.batch(locations
       .filter((l) => known.includes(l.id))
+      // A manager keeps their own store's details current, and only theirs.
+      .filter((l) => isSuper || l.id === me.scope)
       .map((l) => db.prepare("UPDATE locations SET store=?, address=?, eta=?, phone=?, hours=?, maps_url=? WHERE id=?")
         .bind(l.store, l.address, l.eta, l.phone, String(l.hours || "").trim(), String(l.mapsUrl || "").trim(), l.id)));
   }
@@ -2340,12 +2434,12 @@ admin.patch("/automations/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-admin.get("/automation-runs", async (c) => {
+admin.get("/automation-runs", requireSuper, async (c) => {
   const rows = (await c.env.DB.prepare("SELECT r.*, a.name AS automation FROM automation_runs r JOIN automations a ON a.id=r.automation_id ORDER BY r.created_at DESC LIMIT 40").all()).results;
   return c.json({ runs: rows });
 });
 
-admin.get("/events", async (c) => {
+admin.get("/events", requireSuper, async (c) => {
   const rows = (await c.env.DB.prepare("SELECT id, type, entity, at FROM events ORDER BY id DESC LIMIT 40").all()).results;
   return c.json({ events: rows });
 });
@@ -2353,12 +2447,12 @@ admin.get("/events", async (c) => {
 // ---- Payments: gateway status + the reconciliation log ----
 //
 // The key itself is never returned. Only its *prefix* is read, to say whether
-// the shop is pointed at Paystack's test environment or at real money — which
-// is the single thing you most want confirmed before taking a live order, and
-// the thing that is otherwise invisible from inside the app.
+// the shop is pointed at Squad's sandbox or at real money — which is the single
+// thing you most want confirmed before taking a live order, and the thing that
+// is otherwise invisible from inside the app.
 admin.get("/payments", requireSuper, async (c) => {
-  const key = c.env.PAYSTACK_SECRET_KEY || "";
-  const mode = !key ? "off" : key.startsWith("sk_live_") ? "live" : key.startsWith("sk_test_") ? "test" : "unknown";
+  const mode = squadMode(c.env);
+  const key = c.env.SQUAD_SECRET_KEY || "";
   const rows = (await c.env.DB.prepare(
     `SELECT p.id, p.order_no, p.reference, p.amount, p.currency, p.status, p.channel, p.source, p.detail, p.at,
             o.total AS order_total, o.customer
@@ -2369,8 +2463,9 @@ admin.get("/payments", requireSuper, async (c) => {
     "SELECT COUNT(*) AS n FROM orders WHERE pay_status IN ('pending','failed') AND status <> 'Cancelled'"
   ).first();
   return c.json({
-    gateway: { provider: "paystack", mode, configured: !!key },
-    webhookPath: "/api/paystack/webhook",
+    gateway: { provider: "squad", mode, configured: !!key },
+    webhookPath: "/api/squad/webhook",
+    callbackPath: "/",
     unpaidOrders: unpaid ? unpaid.n : 0,
     payments: rows,
   });
@@ -2394,7 +2489,7 @@ admin.post("/orders/:no/mark-paid", requireSuper, async (c) => {
   const no = String(c.req.param("no") || "").toUpperCase();
   const order = await db.prepare("SELECT * FROM orders WHERE no=?").bind(no).first();
   if (!order) return c.json({ error: "Order not found." }, 404);
-  if (order.pay === "Paystack") return c.json({ error: "Card orders are settled by Paystack, not by hand." }, 400);
+  if (isCardOrder(order)) return c.json({ error: "Card orders are settled by the card gateway, not by hand." }, 400);
   if (order.pay_status === "paid") return c.json({ ok: true, already: true });
   const who = c.get("admin");
   await markPaidManually(c.env, order, who.name || who.username || `admin #${who.uid}`);
@@ -2552,7 +2647,7 @@ admin.post("/email/test", requireSuper, async (c) => {
 // the guard turned down can empty the shop.
 //
 // The API key and secret are *not* here and never will be. They are Worker
-// secrets (`wrangler secret put ERP_API_KEY`), like the Paystack key — an
+// secrets (`wrangler secret put ERP_API_KEY`), like the Squad key — an
 // admin screen that can read a credential back is a credential one compromised
 // admin session hands over.
 

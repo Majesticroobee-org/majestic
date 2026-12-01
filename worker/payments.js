@@ -1,25 +1,58 @@
-// Paystack settlement.
+// Card settlement, through Squad (squadco.com — GTCO / HabariPay).
 //
 // The rule this file exists to enforce: **an order is paid when, and only when,
 // the gateway confirms a successful charge for the amount this server asked for,
 // in the currency it asked for.** Nothing a browser sends can settle an order,
 // and nothing settles one twice.
 //
-// Money is handled in kobo (Paystack's smallest unit) from the moment it leaves
+// Money is handled in kobo (Squad's unit for NGN) from the moment it leaves
 // `orders.total` until it comes back, so there is no rounding step in the middle
 // where a naira figure and a kobo figure can drift apart.
+//
+// How the three legs fit together:
+//
+//   initiate  POST /transaction/initiate → a checkout_url the shopper is sent to.
+//   redirect  Squad sends the shopper back to callback_url; the browser tells us
+//             only *which order*, and we ask Squad (GET /transaction/verify/:ref)
+//             what actually happened.
+//   webhook   Squad's server calls us, signed with x-squad-encrypted-body
+//             (HMAC-SHA512 of the body, keyed with the secret key). Even a
+//             correctly signed webhook is not taken at its word: it is a nudge
+//             to ask the verify endpoint, and only that answer settles.
+//
+// The verify-on-every-leg rule is deliberate. Squad's own docs disagree with
+// themselves on small things (whether the signature covers the raw body or
+// re-serialised JSON, "success" vs "Success"), and the one answer that cannot be
+// forged or misread is the one we fetch from Squad ourselves with our key.
 import { releaseSignupPerk } from "./signup.js";
 import { sendMetaPurchase } from "./meta.js";
 import { emitEvent } from "./events.js";
-import { issueEarnedReward } from "./rewards.js";
+import { issueEarnedReward, releaseReward } from "./rewards.js";
 import { getSettings } from "./util.js";
 
-const API = "https://api.paystack.co";
+const LIVE_API = "https://api-d.squadco.com";
+const SANDBOX_API = "https://sandbox-api-d.squadco.com";
 
-// Local testing can point the gateway at `scripts/paystack-stub.mjs`. This is
-// read from the Worker's own environment — never from a request — and is unset
+// The key decides the environment: Squad issues sandbox secret keys as
+// `sandbox_sk_…`, and those only work against the sandbox host. So there is no
+// separate "mode" switch to forget — swap the key and the base follows it.
+//
+// Local testing can point the gateway at `scripts/squad-stub.mjs`. This is read
+// from the Worker's own environment — never from a request — and is unset
 // everywhere except a developer's `.dev.vars`.
-const apiBase = (env) => env.PAYSTACK_API_BASE || API;
+export function squadMode(env) {
+  const key = String(env.SQUAD_SECRET_KEY || "");
+  if (!key) return "off";
+  return key.startsWith("sandbox_") ? "test" : "live";
+}
+const apiBase = (env) => env.SQUAD_API_BASE || (squadMode(env) === "test" ? SANDBOX_API : LIVE_API);
+
+// What `orders.pay` says for a card order. Orders placed while the shop was on
+// Paystack keep that label, so both are "card" wherever it matters (stock
+// that is only held, not sold, until the money lands).
+export const CARD_LABEL = "Card (Squad)";
+export const CARD_LABELS = ["Card (Squad)", "Paystack"];
+export const isCardOrder = (order) => CARD_LABELS.includes(order && order.pay);
 
 // How long an unpaid card order holds its stock. Long enough to find a card and
 // finish a 3-D Secure challenge, short enough that a walked-away checkout does
@@ -28,8 +61,15 @@ export const HOLD_MINUTES = 45;
 
 export const CURRENCY = "NGN";
 
-export function paystackEnabled(env) {
-  return !!env.PAYSTACK_SECRET_KEY;
+// How long a bank-transfer or WhatsApp order holds its stock before the sweep
+// puts it back, if nobody has confirmed the money or moved the order on — the
+// "held for 48 hours" the checkout promises. Long enough that an order whose
+// money landed overnight is never cancelled before staff are in. Any status
+// change in the admin (Packed, Ready, …) takes the order off the clock.
+export const TRANSFER_HOLD_HOURS = 48;
+
+export function cardEnabled(env) {
+  return !!env.SQUAD_SECRET_KEY;
 }
 
 export function toKobo(ngn) {
@@ -37,10 +77,13 @@ export function toKobo(ngn) {
 }
 
 // One reference per attempt. The order number is carried inside it so a payment
-// can be traced from the Paystack dashboard back to an order by eye, and the
-// suffix keeps a retry from colliding with an abandoned first attempt.
+// can be traced from the Squad dashboard back to an order by eye, and the
+// suffix keeps a retry from colliding with an abandoned first attempt. Squad
+// asks for an alphanumeric reference, so the dash in "MR-10234" is dropped and
+// the suffix is letters and digits only.
 function newReference(no) {
-  return `${no.replace(/-/g, "_")}_${Date.now().toString(36)}`;
+  const rand = [...crypto.getRandomValues(new Uint8Array(3))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${String(no).replace(/[^A-Za-z0-9]/g, "")}T${Date.now().toString(36)}${rand}`.toUpperCase();
 }
 
 async function logPayment(db, order_no, row) {
@@ -62,17 +105,43 @@ async function logPayment(db, order_no, row) {
     .run();
 }
 
-async function paystack(env, path, init) {
-  const res = await fetch(apiBase(env) + path, {
-    ...init,
-    headers: {
-      authorization: `Bearer ${env.PAYSTACK_SECRET_KEY}`,
-      "content-type": "application/json",
-      ...(init && init.headers),
-    },
-  });
-  const body = await res.json().catch(() => null);
-  return { ok: res.ok, body };
+async function squad(env, path, init) {
+  try {
+    const res = await fetch(apiBase(env) + path, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${env.SQUAD_SECRET_KEY}`,
+        "content-type": "application/json",
+        ...(init && init.headers),
+      },
+    });
+    const body = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, body };
+  } catch (e) {
+    return { ok: false, status: 0, body: { message: `Couldn't reach Squad: ${String(e.message || e).slice(0, 80)}` } };
+  }
+}
+
+// Squad's verify answer, in the shape the settlement rule reads. Squad names
+// the same facts differently in different places (verify says
+// `transaction_amount` / `transaction_currency_id`; the webhook body says
+// `amount` / `currency`), so both are read here and nowhere else.
+function normalizeCharge(d) {
+  if (!d || typeof d !== "object") return null;
+  return {
+    status: String(d.transaction_status || d.status || "").toLowerCase(),
+    amount: Number(d.transaction_amount != null ? d.transaction_amount : d.amount),
+    currency: String(d.transaction_currency_id || d.currency || "").toUpperCase(),
+    reference: d.transaction_ref || d.reference || "",
+    channel: String(d.transaction_type || d.channel || "").toLowerCase() || null,
+  };
+}
+
+// Ask Squad what happened to a reference. Returns the normalised charge, or
+// null when Squad has nothing (unknown reference, network trouble).
+async function fetchCharge(env, reference) {
+  const { body } = await squad(env, `/transaction/verify/${encodeURIComponent(reference)}`);
+  return body && body.data && (body.success !== false) ? normalizeCharge(body.data) : null;
 }
 
 // ---- Stock reservation -------------------------------------------------
@@ -95,15 +164,16 @@ async function moveStock(db, no, direction) {
 
 // Give an order's reservation back. Returns true only if this call is the one
 // that did it — the conditional UPDATE is the lock.
-async function releaseStock(db, no) {
+export async function releaseStock(db, no) {
   const r = await db.prepare("UPDATE orders SET stock_released=1 WHERE no=? AND stock_released=0").bind(no).run();
   if (!r.meta.changes) return false;
   await moveStock(db, no, "release");
   return true;
 }
 
-// Take it back — for a payment that lands after the hold lapsed.
-async function retakeStock(db, no) {
+// Take it back — for a payment that lands after the hold lapsed, or an order a
+// manager brings back from Cancelled.
+export async function retakeStock(db, no) {
   const r = await db.prepare("UPDATE orders SET stock_released=0 WHERE no=? AND stock_released=1").bind(no).run();
   if (!r.meta.changes) return false;
   await moveStock(db, no, "reserve");
@@ -117,7 +187,7 @@ async function retakeStock(db, no) {
 // Anyone who can reach the webhook can describe a charge; only a charge for the
 // exact amount and currency this server initialized may mark an order paid.
 function chargeSettles(order, data) {
-  if (!data || data.status !== "success") return { ok: false, why: `gateway status ${data ? data.status : "unknown"}` };
+  if (!data || String(data.status).toLowerCase() !== "success") return { ok: false, why: `gateway status ${data ? data.status : "unknown"}` };
   const currency = String(data.currency || "").toUpperCase();
   if (currency !== CURRENCY) return { ok: false, why: `wrong currency ${currency}` };
   const expected = order.pay_amount || toKobo(order.total);
@@ -155,6 +225,9 @@ export async function markPaid(env, order, data, source) {
     .bind(order.no)
     .run();
   if (retaken) {
+    // It was stood down when the hold lapsed; the money says otherwise. Back
+    // into the queue, or it would sit paid-for and never be packed.
+    await db.prepare("UPDATE orders SET status='Processing' WHERE no=? AND status='Cancelled'").bind(order.no).run();
     await db
       .prepare("INSERT INTO order_events (order_no, step, detail, at, done, current, sort) VALUES (?, 'Payment arrived late', 'The hold had lapsed — stock re-reserved, please confirm availability.', NULL, 1, 0, 1)")
       .bind(order.no)
@@ -195,7 +268,7 @@ export async function markPaid(env, order, data, source) {
 // Settle an order a human has confirmed the money for — a bank transfer that
 // landed, cash at the counter. It goes through the same door as a gateway
 // confirmation so the timeline, the automation and the audit log all behave
-// identically, but it records *who* said so, because unlike a Paystack callback
+// identically, but it records *who* said so, because unlike a gateway callback
 // this claim has no independent evidence behind it.
 export async function markPaidManually(env, order, by) {
   return markPaid(
@@ -217,63 +290,72 @@ export async function initializePayment(env, order, origin) {
   const email = (order.email || "").trim();
   if (!email) return { error: "An email address is needed to pay by card." };
 
-  const { ok, body } = await paystack(env, "/transaction/initialize", {
+  const { ok, body } = await squad(env, "/transaction/initiate", {
     method: "POST",
     body: JSON.stringify({
       email,
       amount,
       currency: CURRENCY,
-      reference,
-      callback_url: `${origin}/?psorder=${encodeURIComponent(order.no)}`,
-      metadata: {
-        order_no: order.no,
-        custom_fields: [
-          { display_name: "Order", variable_name: "order_no", value: order.no },
-        ],
-      },
+      initiate_type: "inline",
+      transaction_ref: reference,
+      customer_name: String(order.customer || "").slice(0, 100) || undefined,
+      // Our own parameter, so the return page knows which order to ask about
+      // whatever Squad appends after it.
+      callback_url: `${origin}/?sqorder=${encodeURIComponent(order.no)}`,
+      payment_channels: ["card", "bank", "ussd", "transfer"],
+      metadata: { order_no: order.no },
+      // The shop absorbs the gateway fee; the shopper pays the price they saw.
+      pass_charge: false,
     }),
   });
 
-  const url = ok && body && body.status && body.data ? body.data.authorization_url : null;
+  const url = ok && body && body.data ? body.data.checkout_url : null;
   if (!url) {
-    const detail = (body && (body.message || body.error)) || "gateway did not return a checkout link";
+    const errs = body && body.errors ? Object.values(body.errors).flat().join(" ") : "";
+    const detail = (body && (body.message || body.title)) ? `${body.message || body.title} ${errs}`.trim() : "gateway did not return a checkout link";
     await logPayment(db, order.no, { reference, amount, status: "failed", source: "init", detail });
     return { error: "We couldn't reach the payment gateway. Your order hasn't been charged." };
   }
+  const ref = (body.data && body.data.transaction_ref) || reference;
 
   await db
     .prepare("UPDATE orders SET pay_ref=?, pay_amount=?, pay_expires_at=datetime('now', ?) WHERE no=?")
-    .bind(body.data.reference || reference, amount, `+${HOLD_MINUTES} minutes`, order.no)
+    .bind(ref, amount, `+${HOLD_MINUTES} minutes`, order.no)
     .run();
-  await logPayment(db, order.no, { reference: body.data.reference || reference, amount, status: "initialized", source: "init", detail: "checkout opened" });
-  return { url, reference: body.data.reference || reference };
+  await logPayment(db, order.no, { reference: ref, amount, status: "initialized", source: "init", detail: "checkout opened" });
+  return { url, reference: ref };
 }
 
-// The redirect leg: the shopper is back from Paystack and we ask the gateway
+// The redirect leg: the shopper is back from Squad and we ask the gateway
 // directly what happened, rather than believing the URL they arrived on.
 export async function verifyPayment(env, no) {
   const db = env.DB;
   const order = await db.prepare("SELECT * FROM orders WHERE no=?").bind(no).first();
   if (!order) return { error: "Order not found.", status: 404 };
   if (order.pay_status === "paid") return { paid: true };
-  if (!paystackEnabled(env) || !order.pay_ref) return { paid: false };
+  if (!cardEnabled(env) || !order.pay_ref) return { paid: false };
+  return { paid: await settleFromGateway(env, order, "verify") };
+}
 
-  const { body } = await paystack(env, `/transaction/verify/${encodeURIComponent(order.pay_ref)}`);
-  const data = body && body.status ? body.data : null;
+// Ask Squad about an order's current reference and settle it if, and only if,
+// the answer is a successful charge for exactly what we asked. Shared by the
+// redirect leg, the webhook and the sweep, so all three apply one rule.
+async function settleFromGateway(env, order, source) {
+  const data = await fetchCharge(env, order.pay_ref);
   const verdict = chargeSettles(order, data);
   if (!verdict.ok) {
     // A shopper who simply hasn't finished paying is the ordinary case and not
     // worth a log line; a charge that came back *wrong* very much is.
     if (data && data.status === "success") {
-      await logPayment(db, no, {
+      await logPayment(env.DB, order.no, {
         reference: order.pay_ref, amount: data.amount, currency: data.currency,
-        status: "mismatch", channel: data.channel, source: "verify", detail: verdict.why,
+        status: "mismatch", channel: data.channel, source, detail: verdict.why,
       });
     }
-    return { paid: false };
+    return false;
   }
-  await markPaid(env, order, { ...data, reference: order.pay_ref }, "verify");
-  return { paid: true };
+  await markPaid(env, order, { ...data, reference: order.pay_ref }, source);
+  return true;
 }
 
 // Timing-safe compare of two hex digests.
@@ -284,43 +366,58 @@ function sameDigest(a, b) {
   return diff === 0;
 }
 
-export async function verifySignature(secret, raw, signature) {
+async function hmacHex(secret, text) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-512" }, false, ["sign"]);
-  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(raw));
-  const hex = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  return sameDigest(hex, String(signature || "").toLowerCase());
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(text));
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// The server-to-server leg. Authoritative, and the only one that arrives even
-// when the shopper closes the tab on the bank's 3-D Secure page.
+// x-squad-encrypted-body is HMAC-SHA512 of the payload, keyed with the secret
+// key, hex (Squad's samples upper-case it). Their samples disagree on whether
+// the raw body or re-serialised JSON is hashed, so both are accepted — each
+// still needs the secret key to produce, so neither widens who can sign.
+export async function verifySignature(secret, raw, signature) {
+  const sig = String(signature || "").trim().toLowerCase();
+  if (!secret || !/^[0-9a-f]{128}$/.test(sig)) return false;
+  if (sameDigest(await hmacHex(secret, raw), sig)) return true;
+  let reserialised = null;
+  try { reserialised = JSON.stringify(JSON.parse(raw)); } catch { return false; }
+  return reserialised !== raw && sameDigest(await hmacHex(secret, reserialised), sig);
+}
+
+// The server-to-server leg. Authoritative in *timing* — it arrives even when
+// the shopper closes the tab on the bank's 3-D Secure page — but its contents
+// are only a pointer: the order is settled by what the verify endpoint says.
 export async function handleWebhook(env, raw, signature) {
-  if (!paystackEnabled(env)) return { status: 400, text: "not configured" };
-  if (!(await verifySignature(env.PAYSTACK_SECRET_KEY, raw, signature))) return { status: 401, text: "invalid signature" };
+  if (!cardEnabled(env)) return { status: 400, text: "not configured" };
+  if (raw.length > 64 * 1024) return { status: 413, text: "too large" };
+  if (!(await verifySignature(env.SQUAD_SECRET_KEY, raw, signature))) return { status: 401, text: "invalid signature" };
 
   let event;
   try { event = JSON.parse(raw); } catch { return { status: 400, text: "bad payload" }; }
-  if (event.event !== "charge.success") return { status: 200, text: "ignored" };
+  const name = String(event.Event || event.event || "").toLowerCase();
+  // Only successful charges settle anything. Anything else is acknowledged so
+  // Squad doesn't keep retrying it.
+  if (name && name !== "charge_successful") return { status: 200, text: "ignored" };
 
-  const data = event.data || {};
+  const body = event.Body || event.body || event.data || {};
+  const reference = body.transaction_ref || event.TransactionRef || "";
   // Resolve the order from the reference we issued; the metadata is a fallback
   // for a charge created outside this flow.
   const db = env.DB;
+  const meta = body.meta || body.metadata || {};
   const order =
-    (data.reference && (await db.prepare("SELECT * FROM orders WHERE pay_ref=?").bind(data.reference).first())) ||
-    (data.metadata && data.metadata.order_no && (await db.prepare("SELECT * FROM orders WHERE no=?").bind(data.metadata.order_no).first()));
+    (reference && (await db.prepare("SELECT * FROM orders WHERE pay_ref=?").bind(reference).first())) ||
+    (meta.order_no && (await db.prepare("SELECT * FROM orders WHERE no=?").bind(String(meta.order_no)).first()));
   if (!order) return { status: 200, text: "no matching order" };
-
-  const verdict = chargeSettles(order, data);
-  if (!verdict.ok) {
-    await logPayment(db, order.no, {
-      reference: data.reference, amount: data.amount, currency: data.currency,
-      status: "mismatch", channel: data.channel, source: "webhook", detail: verdict.why,
-    });
-    return { status: 200, text: "not settled" };
-  }
-  await markPaid(env, order, data, "webhook");
-  return { status: 200, text: "ok" };
+  if (order.pay_status === "paid") return { status: 200, text: "already settled" };
+  // A webhook for an older attempt on an order that has since been re-opened
+  // with a new reference: verify the reference the webhook names, not the
+  // current one, so a payment against the first checkout still counts.
+  const target = reference && reference !== order.pay_ref ? { ...order, pay_ref: reference } : order;
+  const ok = await settleFromGateway(env, target, "webhook");
+  return { status: 200, text: ok ? "ok" : "not settled" };
 }
 
 // Re-open payment on an order that was placed but never paid for — the shopper
@@ -328,11 +425,11 @@ export async function handleWebhook(env, raw, signature) {
 // changed their mind.
 export async function resumePayment(env, order, origin) {
   if (order.pay_status === "paid") return { error: "This order is already paid." };
-  if (!paystackEnabled(env)) return { error: "Card payment isn't available right now." };
+  if (!cardEnabled(env)) return { error: "Card payment isn't available right now." };
   if (order.status === "Cancelled") return { error: "This order was cancelled — please place a new one." };
   const init = await initializePayment(env, order, origin);
   if (init.error) return init;
-  await env.DB.prepare("UPDATE orders SET pay='Paystack' WHERE no=?").bind(order.no).run();
+  await env.DB.prepare("UPDATE orders SET pay=? WHERE no=?").bind(CARD_LABEL, order.no).run();
   return init;
 }
 
@@ -347,7 +444,7 @@ export async function releaseExpiredOrders(env) {
   const db = env.DB;
   const stale = (await db.prepare(
     `SELECT * FROM orders
-      WHERE pay_status='pending' AND stock_released=0
+      WHERE pay_status='pending' AND stock_released=0 AND status='Processing'
         AND pay_expires_at IS NOT NULL AND pay_expires_at <= datetime('now')
       LIMIT 50`
   ).all()).results;
@@ -355,18 +452,16 @@ export async function releaseExpiredOrders(env) {
   let expired = 0;
   let rescued = 0;
   for (const order of stale) {
-    if (paystackEnabled(env) && order.pay_ref) {
-      const { body } = await paystack(env, `/transaction/verify/${encodeURIComponent(order.pay_ref)}`).catch(() => ({ body: null }));
-      const data = body && body.status ? body.data : null;
-      if (chargeSettles(order, data).ok) {
-        await markPaid(env, order, { ...data, reference: order.pay_ref }, "sweep");
+    if (cardEnabled(env) && order.pay_ref) {
+      if (await settleFromGateway(env, order, "sweep")) {
         rescued++;
         continue;
       }
     }
     await releaseStock(db, order.no);
-    // A sign-up gift this order was carrying waits for the next one.
+    // A sign-up gift or reward code this order was carrying waits for the next.
     await releaseSignupPerk(db, order.no);
+    if (order.reward_code) await releaseReward(db, order.reward_code, order.no);
     await db
       .prepare("UPDATE orders SET pay_status='expired', status='Cancelled' WHERE no=? AND pay_status='pending'")
       .bind(order.no)
@@ -385,4 +480,4 @@ export async function releaseExpiredOrders(env) {
 }
 
 // Exported for the unit tests, which exercise the settlement rules directly.
-export const _internals = { chargeSettles, sameDigest, newReference };
+export const _internals = { chargeSettles, sameDigest, newReference, normalizeCharge };

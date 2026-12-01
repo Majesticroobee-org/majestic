@@ -40,6 +40,15 @@
   // new uploads go to R2 and images already in D1 keep serving from there —
   // worker/media.js reads either, and the stored /images/<id> URLs never
   // change. Unbind it and uploads simply fall back to D1 again.
+  // Per-IP limits for the public routes a script could abuse (worker/abuse.js).
+  // Counted at the edge in memory, so they cost the database nothing. The
+  // namespace ids are this Worker's own labels — any number unique within the
+  // account. Generous on purpose: many Nigerian mobile users share one IP.
+  "ratelimits": [
+    { "name": "RL_CHECKOUT", "namespace_id": "4101", "simple": { "limit": 20, "period": 60 } },
+    { "name": "RL_FORMS", "namespace_id": "4102", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_LOOKUP", "namespace_id": "4103", "simple": { "limit": 180, "period": 60 } }
+  ],
   "r2_buckets": [
     {
       "binding": "MEDIA",
@@ -47,7 +56,7 @@
     }
   ]
   // Secrets (never committed): ADMIN_PASSWORD, ADMIN_TOKEN_SECRET, and
-  // optionally PAYSTACK_SECRET_KEY. Local dev reads them from .dev.vars
+  // optionally SQUAD_SECRET_KEY, RESEND_API_KEY, RESEND_FROM, STAFF_EMAILS. Local dev reads them from .dev.vars
   // (see .dev.vars.example); production is set via `wrangler secret put`
   // or the GitHub Actions deploy workflow.
 }

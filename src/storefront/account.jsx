@@ -92,6 +92,32 @@ function AuthForm({ ctx }) {
   );
 }
 
+const note = { background: "var(--mr-sand, #f4ece1)", color: "var(--text-body)", borderRadius: "var(--radius-md)", padding: "12px 16px", fontSize: 13.5, lineHeight: 1.55, marginBottom: 22 };
+
+// Until the email is confirmed, past orders and reward codes stay off the
+// account — the note says why and sends the link again.
+function VerifyNote({ ctx }) {
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  if (ctx.cust.emailVerified) {
+    return ctx.verifyMsg ? <div role="status" style={{ ...note, background: "#e4efe4", color: "#2f5a36" }}>{ctx.verifyMsg}</div> : null;
+  }
+  const resend = async () => {
+    setBusy(true);
+    try { setMsg(await ctx.resendVerify()); } catch (e) { setMsg(e.message); } finally { setBusy(false); }
+  };
+  return (
+    <div role="status" style={note}>
+      {ctx.verifyMsg && <div style={{ marginBottom: 6 }}>{ctx.verifyMsg}</div>}
+      <div>Confirm your email to see your past orders and rewards here — we sent a link to <strong>{ctx.cust.email}</strong>.</div>
+      <button type="button" onClick={resend} disabled={busy} style={{ marginTop: 8, background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--mr-purple-700)", textDecoration: "underline", fontFamily: "var(--font-sans)", fontSize: 13 }}>
+        {busy ? "Sending…" : "Send the link again"}
+      </button>
+      {msg && <div style={{ marginTop: 6 }}>{msg}</div>}
+    </div>
+  );
+}
+
 function Dashboard({ ctx }) {
   const { cust, custData } = ctx;
   const [profile, setProfile] = useState({ name: cust.name || "", phone: cust.phone || "", marketingOptIn: !!cust.marketingOptIn });
@@ -101,6 +127,8 @@ function Dashboard({ ctx }) {
   // withdrawn yields no card, and must drop out rather than render an empty one.
   const wishlistCards = ctx.wishlist.map((id) => ctx.products.find((p) => p.id === id)).filter(Boolean).map(ctx.card).filter(Boolean);
   const saveProfile = async () => { await ctx.updateProfile(profile); setSavedMsg("Saved."); setTimeout(() => setSavedMsg(""), 2000); };
+  // The gift's qualifying spend, when the house has set one (Admin → Rewards).
+  const perkMin = parseInt(((ctx.D && ctx.D.settings) || {}).signupPerkMinSpend, 10) || 0;
   const statusTone = (s) => ({ "In transit": "neutral", "Ready for pickup": "gold", Delivered: "success", Collected: "success" }[s] || "neutral");
   return (
     <main style={{ maxWidth: 1100, margin: "0 auto", padding: `clamp(28px, 4vw, 48px) ${PAD}` }}>
@@ -109,6 +137,7 @@ function Dashboard({ ctx }) {
         <button onClick={ctx.custLogout} style={{ background: "none", border: "1px solid var(--border-strong)", borderRadius: "var(--radius-pill)", padding: "8px 16px", fontFamily: "var(--font-sans)", fontSize: 13, color: "var(--mr-purple-800)", cursor: "pointer" }}>Sign out</button>
       </div>
       <GildedRule style={{ margin: "20px 0 28px" }} />
+      <VerifyNote ctx={ctx} />
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(320px, 100%), 1fr))", gap: 20, alignItems: "start" }}>
         <div style={card}>
@@ -142,7 +171,7 @@ function Dashboard({ ctx }) {
               <div style={{ fontSize: 13.5, lineHeight: 1.55, color: "var(--text-body)" }}>
                 {custData.perk.used
                   ? <>Your {custData.perk.perk} came with order <strong style={{ fontWeight: 600 }}>{custData.perk.orderNo}</strong>.</>
-                  : <><strong style={{ fontWeight: 600 }}>{custData.perk.perk.charAt(0).toUpperCase() + custData.perk.perk.slice(1)}</strong> will be added to your next order automatically.</>}
+                  : <><strong style={{ fontWeight: 600 }}>{custData.perk.perk.charAt(0).toUpperCase() + custData.perk.perk.slice(1)}</strong> will be added to your next order{perkMin > 0 ? <> of {ctx.fmt ? ctx.fmt(perkMin) : `₦${perkMin.toLocaleString("en-US")}`} or more</> : null} automatically.</>}
               </div>
             </div>
           )}

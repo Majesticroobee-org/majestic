@@ -95,6 +95,9 @@ const call = async (app, path, { method = "GET", body, token } = {}) => {
 };
 const row = (sql, ...a) => sqlite.prepare(sql).get(...a);
 const superT = await issueToken("test-secret", { typ: "admin", uid: 0, role: "super", scope: null });
+// A real, active account: the admin re-reads a named session's account on
+// every request, so a token for an account that doesn't exist is refused.
+sqlite.prepare("INSERT INTO admin_users (id, username, name, role, scope, pass_hash, pass_salt, must_change) VALUES (41, 'lagosmgr', 'Lagos Manager', 'manager', 'lagos', 'x', 'x', 0)").run();
 const lagosT = await issueToken("test-secret", { typ: "admin", uid: 41, role: "manager", scope: "lagos" });
 
 // One fragrance with plenty everywhere, and one only Lagos holds.

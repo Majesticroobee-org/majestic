@@ -132,6 +132,59 @@ const BLANK_MINT = {
   ownerContact: "", ownerName: "", expiryDays: "90", count: "1", code: "", note: "",
 };
 
+// What the sign-up pop-up promises, and what an order must spend to carry it.
+// Below the minimum the gift isn't used up — it waits for an order that
+// qualifies (worker/signup.js).
+function SignupGiftCard({ ctx }) {
+  const [gift, setGift] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  // Seeded once, when settings first arrive — not on every reload, which
+  // would throw away an edit in progress.
+  useEffect(() => {
+    if (gift || !ctx.settingsData) return;
+    const current = ctx.settingsData.settings || {};
+    setGift({
+      on: current.signupPerkOn !== false,
+      perk: current.signupPerk || "2 free perfumes",
+      minSpend: String(parseInt(current.signupPerkMinSpend, 10) || 0),
+    });
+  }, [ctx.settingsData, gift]);
+  if (!gift) return null;
+  const save = async () => {
+    setBusy(true); setErr("");
+    try {
+      await api.put("/api/admin/settings", {
+        settings: {
+          signupPerkOn: !!gift.on,
+          signupPerk: gift.perk.trim() || "2 free perfumes",
+          signupPerkMinSpend: Math.max(0, parseInt(String(gift.minSpend).replace(/[^\d]/g, ""), 10) || 0),
+        },
+      }, ctx.token);
+      ctx.flash("Sign-up gift saved");
+      ctx.loadSettings();
+    } catch (e) { ctx.authFail(e); setErr(e.message); }
+    setBusy(false);
+  };
+  return (
+    <div style={{ ...card, padding: 24 }}>
+      <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-strong)", marginBottom: 6 }}>Sign-up gift</div>
+      <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginBottom: 16, lineHeight: 1.5 }}>
+        What the sign-up pop-up gives with a new subscriber's next order. A minimum spend stops it being collected with the cheapest item and a fresh email each time.
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <Switch label="Offer a sign-up gift" checked={!!gift.on} onChange={(e) => setGift({ ...gift, on: e.target.checked })} />
+        <Input label="The gift" value={gift.perk} onChange={(e) => setGift({ ...gift, perk: e.target.value })} placeholder="2 free perfumes" />
+        <Input label="Minimum spend for the gift (₦)" inputMode="numeric" value={gift.minSpend}
+          onChange={(e) => setGift({ ...gift, minSpend: e.target.value.replace(/[^\d]/g, "") })}
+          placeholder="0" hint="On goods, after any discount, before delivery. 0 = any order. Shoppers are told the minimum." />
+        {err && <div style={{ fontSize: 12, color: "#c0587a" }}>{err}</div>}
+        <Button variant="primary" block disabled={busy} onClick={save}>Save gift</Button>
+      </div>
+    </div>
+  );
+}
+
 export function Rewards({ ctx }) {
   const [data, setData] = useState(null);
   const [variants, setVariants] = useState([]);
@@ -266,6 +319,10 @@ export function Rewards({ ctx }) {
             <Button variant="primary" block disabled={busy} onClick={saveRule}>Save rule</Button>
           </div>
         </div>
+
+        {/* The sign-up pop-up's gift — owners only, like every setting that
+            gives stock away (worker/admin.js SUPER_ONLY_SETTINGS). */}
+        {ctx.isSuper && <SignupGiftCard ctx={ctx} />}
 
         {/* Minting by hand */}
         <div style={{ ...card, padding: 24 }}>

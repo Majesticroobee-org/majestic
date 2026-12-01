@@ -6,10 +6,10 @@
 // order eventually gives its stock back — unless it turns out to have been paid
 // for after all.
 import {
-  markPaid, handleWebhook, verifySignature, releaseExpiredOrders, toKobo, _internals,
+  markPaid, handleWebhook, verifySignature, releaseExpiredOrders, toKobo, squadMode, _internals,
 } from "../worker/payments.js";
 
-const { chargeSettles, sameDigest } = _internals;
+const { chargeSettles, sameDigest, newReference, normalizeCharge } = _internals;
 
 let failures = 0;
 const check = (label, got, want) => {
@@ -63,7 +63,7 @@ function fakeDb({ orders = [], items = [], updates = {} } = {}) {
 const ORDER = {
   no: "MR-10001", customer: "Ada", email: "ada@example.com", phone: "08030000000",
   total: 42500, pay_amount: 4250000, pay_status: "pending", status: "Processing",
-  pay_ref: "MR_10001_abc", stock_released: 0,
+  pay_ref: "MR10001TABC", stock_released: 0,
 };
 
 const wrote = (db, re) => db.log.filter((l) => re.test(l.sql)).length;
@@ -87,56 +87,126 @@ check("differing digests don't", sameDigest("abc123", "abc124"), false);
 check("a shorter digest doesn't", sameDigest("abc123", "abc12"), false);
 check("a missing signature doesn't", sameDigest("abc123", undefined), false);
 
-// ---- 3. A webhook is only believed when it is signed and correct --------
+// ---- 3. A webhook is only believed when it is signed — and even then, only
+//         Squad's own verify endpoint settles anything -------------------
 
-const SECRET = "sk_test_majestic";
-const body = JSON.stringify({
-  event: "charge.success",
-  data: { reference: ORDER.pay_ref, status: "success", currency: "NGN", amount: 4250000, channel: "card" },
+const SECRET = "sandbox_sk_majestic";
+const env = (db, extra = {}) => ({ DB: db, SQUAD_SECRET_KEY: SECRET, ...extra });
+// Squad's documented payload: Event / TransactionRef / Body.
+const webhook = (over = {}) => JSON.stringify({
+  Event: "charge_successful", TransactionRef: ORDER.pay_ref,
+  Body: { amount: 4250000, transaction_ref: ORDER.pay_ref, gateway_ref: ORDER.pay_ref + "_1_1", transaction_status: "Success",
+    email: ORDER.email, currency: "NGN", transaction_type: "Card", meta: { order_no: ORDER.no }, ...over },
 });
-const sign = async (raw) => {
+const body = webhook();
+const hmac = async (raw) => {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", enc.encode(SECRET), { name: "HMAC", hash: "SHA-512" }, false, ["sign"]);
   const mac = await crypto.subtle.sign("HMAC", key, enc.encode(raw));
   return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
 };
+// Squad's samples send the digest upper-case.
+const sign = async (raw) => (await hmac(raw)).toUpperCase();
 const goodSig = await sign(body);
 
-check("a valid signature verifies", await verifySignature(SECRET, body, goodSig), true);
-check("a tampered body doesn't", await verifySignature(SECRET, body + " ", goodSig), false);
+// The verify endpoint, as Squad answers it. Each test sets what Squad "says".
+let squadSays = null;
+let verifyCalls = 0;
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url) => {
+  if (String(url).includes("/transaction/verify/")) {
+    verifyCalls++;
+    if (!squadSays) return new Response(JSON.stringify({ status: 400, success: false, message: "Invalid transaction reference", data: {} }), { status: 400 });
+    return new Response(JSON.stringify({ status: 200, success: true, message: "Success", data: squadSays }), { headers: { "content-type": "application/json" } });
+  }
+  throw new Error("unexpected fetch " + url);
+};
+const paidInFull = { transaction_amount: 4250000, transaction_ref: ORDER.pay_ref, transaction_status: "Success", transaction_currency_id: "NGN", transaction_type: "Card" };
+
+check("an upper-case signature verifies", await verifySignature(SECRET, body, goodSig), true);
+check("a lower-case one does too", await verifySignature(SECRET, body, goodSig.toLowerCase()), true);
+check("a tampered amount doesn't", await verifySignature(SECRET, body.replace("4250000", "4250001"), goodSig), false);
+check("a tampered reference doesn't", await verifySignature(SECRET, body.replace(/MR10001TABC/g, "MR10002TABC"), goodSig), false);
+check("the wrong key doesn't", await verifySignature("sandbox_sk_other", body, goodSig), false);
+check("garbage doesn't", await verifySignature(SECRET, body, "deadbeef"), false);
+{
+  // Squad's Node sample hashes JSON.stringify(parsed body): a pretty-printed
+  // raw body signed that way must still verify — but only with the key.
+  const pretty = JSON.stringify(JSON.parse(body), null, 2);
+  check("a signature over re-serialised JSON verifies", await verifySignature(SECRET, pretty, await sign(body)), true);
+}
 
 {
   const db = fakeDb({ orders: [ORDER] });
-  const r = await handleWebhook({ DB: db, PAYSTACK_SECRET_KEY: SECRET }, body, "deadbeef");
+  const r = await handleWebhook(env(db), body, "deadbeef");
   check("an unsigned webhook is rejected", r.status, 401);
   check("...and writes nothing", wrote(db, /UPDATE orders/), 0);
 }
 
 {
+  squadSays = paidInFull; verifyCalls = 0;
   const db = fakeDb({ orders: [ORDER] });
-  const r = await handleWebhook({ DB: db, PAYSTACK_SECRET_KEY: SECRET }, body, goodSig);
-  check("a signed, matching webhook settles the order", r.status, 200);
+  const r = await handleWebhook(env(db), body, goodSig);
+  check("a signed webhook Squad confirms settles the order", r.status, 200);
+  check("...after asking Squad's verify endpoint", verifyCalls, 1);
   check("...and marks it paid", wrote(db, /UPDATE orders SET pay_status='paid'/), 1);
 }
 
 {
-  // The dangerous one: a correctly signed webhook claiming a trivial amount.
-  const cheap = JSON.stringify({
-    event: "charge.success",
-    data: { reference: ORDER.pay_ref, status: "success", currency: "NGN", amount: 100, channel: "card" },
-  });
+  // Signed and claiming the full amount — but Squad, asked directly, says the
+  // charge didn't go through. The verify answer wins.
+  squadSays = { ...paidInFull, transaction_status: "failed" };
   const db = fakeDb({ orders: [ORDER] });
-  const r = await handleWebhook({ DB: db, PAYSTACK_SECRET_KEY: await sign(cheap).then(() => SECRET) }, cheap, await sign(cheap));
-  check("a signed webhook for ₦1 does not settle a ₦42,500 order", wrote(db, /UPDATE orders SET pay_status='paid'/), 0);
+  const r = await handleWebhook(env(db), body, goodSig);
+  check("a signed webhook Squad does not confirm settles nothing", [r.status, wrote(db, /UPDATE orders SET pay_status='paid'/)], [200, 0]);
+}
+
+{
+  // The dangerous one: a charge for a trivial amount against a ₦42,500 order.
+  squadSays = { ...paidInFull, transaction_amount: 100 };
+  const cheap = webhook({ amount: 100 });
+  const db = fakeDb({ orders: [ORDER] });
+  const r = await handleWebhook(env(db), cheap, await sign(cheap));
+  check("a ₦1 charge does not settle a ₦42,500 order", wrote(db, /UPDATE orders SET pay_status='paid'/), 0);
   check("...and the mismatch is recorded", wrote(db, /INSERT INTO payments/), 1);
   check("...and the webhook is still acknowledged", r.status, 200);
 }
 
 {
+  squadSays = { ...paidInFull, transaction_currency_id: "USD" };
+  const db = fakeDb({ orders: [ORDER] });
+  await handleWebhook(env(db), body, goodSig);
+  check("a charge in dollars does not settle a naira order", wrote(db, /UPDATE orders SET pay_status='paid'/), 0);
+}
+
+{
+  squadSays = paidInFull;
   const db = fakeDb({ orders: [] });
-  const r = await handleWebhook({ DB: db, PAYSTACK_SECRET_KEY: SECRET }, body, goodSig);
+  const r = await handleWebhook(env(db), body, goodSig);
   check("a webhook for an unknown order is acknowledged, not actioned", [r.status, wrote(db, /UPDATE orders SET pay_status='paid'/)], [200, 0]);
 }
+
+{
+  const other = JSON.stringify({ Event: "refund_successful", TransactionRef: ORDER.pay_ref, Body: {} });
+  const db = fakeDb({ orders: [ORDER] });
+  const r = await handleWebhook(env(db), other, await sign(other));
+  check("other events are acknowledged and ignored", [r.status, r.text], [200, "ignored"]);
+}
+
+{
+  const db = fakeDb({ orders: [ORDER] });
+  const r = await handleWebhook({ DB: db }, body, goodSig);
+  check("with no key configured, the webhook refuses", r.status, 400);
+}
+
+check("lower-case 'success' from Squad also settles", chargeSettles(ORDER, normalizeCharge({ ...paidInFull, transaction_status: "success" })).ok, true);
+check("the webhook body's field names read the same", normalizeCharge({ amount: 5, currency: "ngn", transaction_status: "Success", transaction_ref: "X" }), { status: "success", amount: 5, currency: "NGN", reference: "X", channel: null });
+check("a reference is alphanumeric for Squad", /^[A-Z0-9]+$/.test(newReference("MR-10234")), true);
+check("...carries the order number", newReference("MR-10234").startsWith("MR10234T"), true);
+check("...and differs per attempt", newReference("MR-1") !== newReference("MR-1"), true);
+check("a sandbox key points at the sandbox", squadMode({ SQUAD_SECRET_KEY: "sandbox_sk_x" }), "test");
+check("any other key is live", squadMode({ SQUAD_SECRET_KEY: "sk_live_or_whatever" }), "live");
+check("no key, no card payments", squadMode({}), "off");
 
 // ---- 4. An order settles exactly once ----------------------------------
 
@@ -174,16 +244,22 @@ check("a tampered body doesn't", await verifySignature(SECRET, body + " ", goodS
   // Paid in the last second before the hold ran out — the sweep must notice
   // rather than cancelling an order the customer has already been charged for.
   const lapsed = { ...ORDER, pay_expires_at: "2020-01-01 00:00:00" };
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response(JSON.stringify({
-    status: true, data: { status: "success", currency: "NGN", amount: 4250000, channel: "card" },
-  }), { headers: { "content-type": "application/json" } });
+  squadSays = paidInFull;
   const db = fakeDb({ orders: [lapsed], updates: { orders: 1 } });
-  const r = await releaseExpiredOrders({ DB: db, PAYSTACK_SECRET_KEY: SECRET });
-  globalThis.fetch = realFetch;
+  const r = await releaseExpiredOrders(env(db));
   check("an order paid at the last second is rescued, not cancelled", r, { expired: 0, rescued: 1 });
   check("...and its stock is not released", wrote(db, /UPDATE stock SET qty = qty \+ \?/), 0);
 }
+
+{
+  // Squad unreachable: the order lapses rather than being held forever.
+  const lapsed = { ...ORDER, pay_expires_at: "2020-01-01 00:00:00" };
+  globalThis.fetch = async () => { throw new Error("network down"); };
+  const db = fakeDb({ orders: [lapsed], items: [{ variant_id: 7, qty: 2, location_id: "abuja" }] });
+  const r = await releaseExpiredOrders(env(db));
+  check("with Squad unreachable, a lapsed order still expires", r, { expired: 1, rescued: 0 });
+}
+globalThis.fetch = realFetch;
 
 console.log(failures ? `\n${failures} payment case(s) failed.` : "\nAll payment cases pass.");
 process.exit(failures ? 1 : 0);

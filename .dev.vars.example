@@ -2,14 +2,24 @@
 ADMIN_PASSWORD=majestic-dev
 ADMIN_TOKEN_SECRET=dev-only-change-me
 
-# Paystack. The secret key is the only credential needed — the integration uses
-# the redirect flow, so no public key is involved and nothing reaches the
-# browser. Use the sk_test_ key from Paystack → Settings → API Keys & Webhooks;
-# with it, the test cards charge play money.
+# Owners who may sign in to the admin with a code emailed to them (as super
+# admin), comma-separated. Needs email (Resend, below) to be connected; staff
+# accounts get their own sign-in email in Admin → Team instead.
+# STAFF_EMAILS=owner@example.com, partner@example.com
+
+# Squad (squadco.com). The secret key is the only credential needed — the
+# integration uses the redirect flow, so the public key is never used and
+# nothing reaches the browser. Squad dashboard → Profile → API & Webhook.
+#
+# A sandbox key (sandbox_sk_…, from sandbox.squadco.com) talks to Squad's
+# sandbox automatically; any other key is treated as live. No other setting.
 #
 # Leave it unset and the card option is hidden at checkout entirely, so bank
 # transfer and WhatsApp still work.
-# PAYSTACK_SECRET_KEY=sk_test_xxx
+# SQUAD_SECRET_KEY=sandbox_sk_xxx
+#
+# Local only: point the Worker at scripts/squad-stub.mjs instead of Squad.
+# SQUAD_API_BASE=http://127.0.0.1:9999
 
 # ERPRevolution (ERPrev). Issue these in the ERP at Administration › General
 # Configuration › Manage API Access → Add Access API Token, attached to a

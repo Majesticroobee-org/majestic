@@ -142,64 +142,150 @@ const uuidish = (s) => typeof s === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(s);
  * a measurement failure must never be visible to a shopper.
  */
 export async function ingest(env, body, { ua = "", country = "", cfVerifiedBot = false, settings = null } = {}) {
+  const [r] = await ingestMany(env, [{ body, ua, country, cfVerifiedBot }], { settings });
+  return r;
+}
+
+/**
+ * Write many batches — from many visitors — in as few database round trips as
+ * the rules allow.
+ *
+ * The database is the one thing in this stack that doesn't scale out, and this
+ * stream is its busiest writer: every active shopper's browser reports every
+ * few seconds. Taken one batch at a time that is three or four round trips per
+ * browser per report, and a few thousand shoppers saturate it. Here a whole
+ * set of reports costs one read of every session's count, then the writes in
+ * batches of up to 50 statements. Each report gets back exactly the answer
+ * `ingest` would have given it alone.
+ */
+export async function ingestMany(env, jobs, { settings = null } = {}) {
   const db = env.DB;
+  const results = jobs.map(() => ({ ok: false, wrote: 0 }));
   const cfg = insightsConfig(settings || (await getSettings(db)));
-  if (!cfg.on) return { ok: true, wrote: 0, off: true };
+  if (!cfg.on) return jobs.map(() => ({ ok: true, wrote: 0, off: true }));
 
-  const sessionId = body && body.sid;
-  const visitorId = body && body.vid;
-  if (!uuidish(sessionId) || !uuidish(visitorId)) return { ok: false, wrote: 0 };
+  // Validate each report and group them by session, keeping arrival order.
+  const bySid = new Map();
+  jobs.forEach((job, i) => {
+    const body = job.body;
+    const sid = body && body.sid;
+    const vid = body && body.vid;
+    if (!uuidish(sid) || !uuidish(vid)) return;
+    const events = sanitiseBatch(body.events);
+    if (!events.length) { results[i] = { ok: true, wrote: 0 }; return; }
+    if (!bySid.has(sid)) bySid.set(sid, []);
+    bySid.get(sid).push({ i, body, vid, events, ua: job.ua || "", country: job.country || "", cfVerifiedBot: !!job.cfVerifiedBot });
+  });
+  if (!bySid.size) return results;
 
-  const events = sanitiseBatch(body.events);
-  if (!events.length) return { ok: true, wrote: 0 };
-
-  const bot = looksLikeBot(ua, { cfVerifiedBot });
-  const existing = await db.prepare("SELECT id, events_written FROM (SELECT id, (SELECT COUNT(*) FROM session_events WHERE session_id = s.id) AS events_written FROM sessions s WHERE s.id = ?)").bind(sessionId).first();
-
-  if (!existing) {
-    await db.prepare(
-      `INSERT INTO sessions (id, visitor_id, entry_path, referrer, utm_source, utm_medium, utm_campaign, device, country, city_pref, is_bot)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO NOTHING`
-    ).bind(
-      sessionId, visitorId, safePath(body.path), referrerHost(body.ref),
-      String(body.utmSource || "").trim().slice(0, 60),
-      String(body.utmMedium || "").trim().slice(0, 60),
-      String(body.utmCampaign || "").trim().slice(0, 60),
-      deviceOf(ua), String(country || "").slice(0, 2),
-      String(body.city || "").trim().slice(0, 40),
-      bot ? 1 : 0
-    ).run();
-  } else if (existing.events_written >= MAX_SESSION_EVENTS) {
-    // The session has said enough. Its counters stay current; the log stops.
-    await db.prepare("UPDATE sessions SET last_seen = datetime('now') WHERE id = ?").bind(sessionId).run();
-    return { ok: true, wrote: 0, capped: true };
+  // How much each session has already written — one query per 90 sessions
+  // (D1 allows 100 bound parameters a statement).
+  const sids = [...bySid.keys()];
+  const written = new Map();
+  for (let k = 0; k < sids.length; k += 90) {
+    const chunk = sids.slice(k, k + 90);
+    const rows = (await db.prepare(
+      `SELECT s.id AS id, (SELECT COUNT(*) FROM session_events e WHERE e.session_id = s.id) AS n
+         FROM sessions s WHERE s.id IN (${chunk.map(() => "?").join(",")})`
+    ).bind(...chunk).all()).results;
+    for (const r of rows) written.set(r.id, r.n);
   }
 
-  const room = existing ? Math.max(0, MAX_SESSION_EVENTS - existing.events_written) : MAX_SESSION_EVENTS;
-  const writing = events.slice(0, room);
-  const t = tallyBatch(events);
+  const stmts = [];
+  for (const [sid, group] of bySid) {
+    const first = group[0];
+    const exists = written.has(sid);
+    if (!exists) {
+      const body = first.body;
+      stmts.push(db.prepare(
+        `INSERT INTO sessions (id, visitor_id, entry_path, referrer, utm_source, utm_medium, utm_campaign, device, country, city_pref, is_bot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO NOTHING`
+      ).bind(
+        sid, first.vid, safePath(body.path), referrerHost(body.ref),
+        String(body.utmSource || "").trim().slice(0, 60),
+        String(body.utmMedium || "").trim().slice(0, 60),
+        String(body.utmCampaign || "").trim().slice(0, 60),
+        deviceOf(first.ua), String(first.country || "").slice(0, 2),
+        String(body.city || "").trim().slice(0, 40),
+        looksLikeBot(first.ua, { cfVerifiedBot: first.cfVerifiedBot }) ? 1 : 0
+      ));
+    } else if (written.get(sid) >= MAX_SESSION_EVENTS) {
+      // The session has said enough. Its counters stay current; the log stops.
+      stmts.push(db.prepare("UPDATE sessions SET last_seen = datetime('now') WHERE id = ?").bind(sid));
+      for (const g of group) results[g.i] = { ok: true, wrote: 0, capped: true };
+      continue;
+    }
 
-  const stmts = writing.map((e) =>
-    db.prepare("INSERT INTO session_events (session_id, type, product_id, variant_id, value_ngn, meta) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(sessionId, e.type, e.productId, e.variantId, e.value, JSON.stringify(e.meta))
-  );
-  stmts.push(
-    db.prepare(
-      `UPDATE sessions SET last_seen = datetime('now'), views = views + ?, carts = carts + ?,
-         checkouts = checkouts + ?, orders = orders + ?, revenue = revenue + ?,
-         cart_value = CASE WHEN ? IS NULL THEN cart_value ELSE ? END,
-         city_pref = CASE WHEN ? = '' THEN city_pref ELSE ? END
-       WHERE id = ?`
-    ).bind(
-      t.views, t.carts, t.checkouts, t.orders, t.revenue,
-      t.cartValue, t.cartValue,
-      String(body.city || "").trim().slice(0, 40), String(body.city || "").trim().slice(0, 40),
-      sessionId
-    )
-  );
-  for (let i = 0; i < stmts.length; i += 40) await db.batch(stmts.slice(i, i + 40));
-  return { ok: true, wrote: writing.length };
+    let room = exists ? Math.max(0, MAX_SESSION_EVENTS - written.get(sid)) : MAX_SESSION_EVENTS;
+    const total = { views: 0, carts: 0, checkouts: 0, orders: 0, revenue: 0, cartValue: null };
+    let city = "";
+    for (const g of group) {
+      const writing = g.events.slice(0, room);
+      room -= writing.length;
+      for (const e of writing) {
+        stmts.push(db.prepare("INSERT INTO session_events (session_id, type, product_id, variant_id, value_ngn, meta) VALUES (?, ?, ?, ?, ?, ?)")
+          .bind(sid, e.type, e.productId, e.variantId, e.value, JSON.stringify(e.meta)));
+      }
+      const t = tallyBatch(g.events);
+      total.views += t.views; total.carts += t.carts; total.checkouts += t.checkouts;
+      total.orders += t.orders; total.revenue += t.revenue;
+      // A later report's cart value is the newer one.
+      if (t.cartValue !== null) total.cartValue = t.cartValue;
+      const cityHere = String(g.body.city || "").trim().slice(0, 40);
+      if (cityHere) city = cityHere;
+      results[g.i] = { ok: true, wrote: writing.length };
+    }
+    stmts.push(
+      db.prepare(
+        `UPDATE sessions SET last_seen = datetime('now'), views = views + ?, carts = carts + ?,
+           checkouts = checkouts + ?, orders = orders + ?, revenue = revenue + ?,
+           cart_value = CASE WHEN ? IS NULL THEN cart_value ELSE ? END,
+           city_pref = CASE WHEN ? = '' THEN city_pref ELSE ? END
+         WHERE id = ?`
+      ).bind(
+        total.views, total.carts, total.checkouts, total.orders, total.revenue,
+        total.cartValue, total.cartValue, city, city, sid
+      )
+    );
+  }
+  for (let k = 0; k < stmts.length; k += 50) await db.batch(stmts.slice(k, k + 50));
+  return results;
+}
+
+// ---- Coalescing ------------------------------------------------------------
+//
+// A Worker instance serves many shoppers at once. Rather than each report
+// costing its own database writes, reports wait here for up to FLUSH_DELAY_MS
+// and leave together through `ingestMany` — so database writes grow with the
+// number of Worker instances, not the number of shoppers.
+//
+// The trade: if Cloudflare retires an instance in the second between a report
+// arriving and the flush, that second of browsing is not counted. Orders,
+// payments and anything else that matters are never written this way.
+
+const FLUSH_DELAY_MS = 1000;
+const FLUSH_AT = 200;
+let pendingJobs = [];
+let flushScheduled = false;
+
+async function flushPending(env) {
+  flushScheduled = false;
+  const jobs = pendingJobs;
+  pendingJobs = [];
+  if (!jobs.length) return;
+  try { await ingestMany(env, jobs); } catch (e) { console.error("insight flush failed", e); }
+}
+
+/** Queue one browser's report. `waitUntil` keeps the instance alive to flush. */
+export function queueIngest(env, waitUntil, job) {
+  pendingJobs.push(job);
+  if (pendingJobs.length >= FLUSH_AT) {
+    waitUntil(flushPending(env));
+  } else if (!flushScheduled) {
+    flushScheduled = true;
+    waitUntil(new Promise((r) => setTimeout(r, FLUSH_DELAY_MS)).then(() => flushPending(env)));
+  }
 }
 
 /**

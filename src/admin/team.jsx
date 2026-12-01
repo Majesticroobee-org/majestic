@@ -23,7 +23,7 @@ function IssuedPassphrase({ label, value, onDone }) {
 
 export function TeamPage({ ctx }) {
   const [users, setUsers] = useState([]);
-  const [form, setForm] = useState({ username: "", name: "", role: "manager", scope: "abuja" });
+  const [form, setForm] = useState({ username: "", name: "", email: "", role: "manager", scope: "abuja" });
   const [issued, setIssued] = useState(null);
   const [err, setErr] = useState("");
   const load = () => api.get("/api/admin/users", ctx.token).then((r) => setUsers(r.users)).catch(ctx.authFail);
@@ -32,7 +32,7 @@ export function TeamPage({ ctx }) {
     try {
       const r = await api.post("/api/admin/users", form, ctx.token);
       setIssued({ label: `Password for @${r.username}`, value: r.passphrase });
-      setForm({ username: "", name: "", role: "manager", scope: "abuja" });
+      setForm({ username: "", name: "", email: "", role: "manager", scope: "abuja" });
       setErr("");
       load();
     } catch (e) { ctx.authFail(e); setErr(e.message); }
@@ -40,6 +40,13 @@ export function TeamPage({ ctx }) {
   const reset = async (u) => {
     try { const r = await api.post(`/api/admin/users/${u.id}/reset`, {}, ctx.token); setIssued({ label: `New password for @${u.username}`, value: r.passphrase }); load(); }
     catch (e) { ctx.authFail(e); }
+  };
+  // The address a staff member's sign-in codes go to. Blank removes it.
+  const setEmail = async (u) => {
+    const next = window.prompt(`Sign-in email for ${u.name} (leave blank to remove):`, u.email || "");
+    if (next === null) return;
+    try { await api.patch(`/api/admin/users/${u.id}`, { email: next.trim() }, ctx.token); setErr(""); load(); }
+    catch (e) { ctx.authFail(e); setErr(e.message); }
   };
   const toggle = async (u) => {
     try { await api.patch(`/api/admin/users/${u.id}`, { active: !u.active }, ctx.token); load(); }
@@ -53,6 +60,8 @@ export function TeamPage({ ctx }) {
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <Input label="Username" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value.toLowerCase().replace(/\s/g, "") })} placeholder="amaka" />
           <Input label="Full name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Amaka Okoro" />
+          <Input label="Email (for sign-in codes)" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="amaka@majesticroobee.shop"
+            hint="With an email set, they can sign in with a code sent there instead of a password." />
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <Select label="Role" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
               <option value="manager">Store manager</option>
@@ -83,11 +92,13 @@ export function TeamPage({ ctx }) {
                   <div style={{ ...cell, paddingLeft: 22 }}>
                     <div style={{ color: "var(--text-strong)", fontWeight: 500 }}>{u.name}</div>
                     <div style={{ fontSize: 11, color: "var(--text-muted)" }}>@{u.username}</div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>{u.email || "no sign-in email"}</div>
                   </div>
                   <div style={{ ...cell, color: "var(--text-body)" }}>{u.role === "super" ? "Super admin" : `${u.scope} manager`}{u.must_change ? " · passphrase pending" : ""}</div>
                   <div style={{ ...cell }}><span style={{ fontSize: 11, fontWeight: 500, padding: "3px 10px", borderRadius: "var(--radius-pill)", ...statusBadge(u.totp_enabled ? "good" : "mute") }}>{u.totp_enabled ? "On" : "Off"}</span></div>
                   <div style={{ ...cell }}><span style={{ fontSize: 11, fontWeight: 500, padding: "3px 10px", borderRadius: "var(--radius-pill)", background: b.bg, color: b.fg }}>{u.active ? "Active" : "Disabled"}</span></div>
                   <div style={{ ...cell, paddingRight: 22, display: "flex", gap: 12 }}>
+                    <button onClick={() => setEmail(u)} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 12, color: "var(--mr-purple-700)", fontFamily: "var(--font-sans)", padding: 0 }}>{u.email ? "Change email" : "Add email"}</button>
                     <button onClick={() => reset(u)} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 12, color: "var(--mr-purple-700)", fontFamily: "var(--font-sans)", padding: 0 }}>Reset passphrase</button>
                     <button onClick={() => toggle(u)} style={{ background: "none", border: "none", cursor: "pointer", fontSize: 12, color: u.active ? "var(--mr-orchid-600)" : "#3f6b45", fontFamily: "var(--font-sans)", padding: 0 }}>{u.active ? "Disable" : "Enable"}</button>
                   </div>

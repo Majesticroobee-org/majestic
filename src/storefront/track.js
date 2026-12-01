@@ -21,7 +21,10 @@ const OPTOUT_KEY = "mr-no-measure";
 // A visit is over after half an hour of quiet, which is the convention every
 // analytics tool uses and the one the house's own numbers will be compared to.
 const SESSION_GAP_MS = 30 * 60 * 1000;
-const FLUSH_MS = 5000;
+// How often a page reports. Ten seconds keeps the stream close to live while
+// halving the requests a crowd of shoppers makes; the last events of a visit
+// still leave on pagehide via sendBeacon, so a short interval buys nothing.
+const FLUSH_MS = 10000;
 
 let queue = [];
 let timer = null;

@@ -1,7 +1,7 @@
 // Meta's Conversions API: the server's own word that a purchase happened.
 //
 // The pixel in the browser reports a purchase too, but it can be blocked, and
-// it never runs for a buyer who pays on Paystack's page and closes the tab.
+// it never runs for a buyer who pays on the card gateway's page and closes the tab.
 // This sends the same Purchase from the server, under the same event id (the
 // order number), so Meta counts the sale once and can still tie it to the ad
 // that brought the buyer in.

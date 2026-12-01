@@ -35,6 +35,17 @@ export function perkFor(settings = {}) {
 }
 
 /**
+ * The least an order must spend on goods (after any discount, before delivery)
+ * to carry the sign-up gift. 0 — the default — means any order. Set by an owner
+ * on Admin → Rewards, so a throwaway email and the cheapest item in the shop
+ * can't keep collecting free perfumes.
+ */
+export function perkMinSpend(settings = {}) {
+  const n = parseInt(settings.signupPerkMinSpend, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
  * Add someone to the list, or update them.
  *
  * `perk` is only ever granted to a row that has never had one, so a second
@@ -64,10 +75,13 @@ export async function joinList(db, { email, name = "", phone = "", optIn, source
 
 /**
  * Attach an unused sign-up perk to a newly placed order, if its buyer has one
- * waiting — matched on email, or on the phone number's last ten digits.
+ * waiting — matched on email, or on the phone number's last ten digits — and
+ * the order spends at least `minSpend` on goods. Below that, the gift isn't
+ * used up: it waits for an order that qualifies.
  * Returns the note written on the order, or "".
  */
-export async function applySignupPerk(db, { no, email, phone }) {
+export async function applySignupPerk(db, { no, email, phone, spend = Infinity, minSpend = 0 }) {
+  if (minSpend > 0 && !(spend >= minSpend)) return "";
   const addr = lc(email);
   const key = phoneKey(phone);
   if (!isEmail(addr) && key.length < 7) return "";
