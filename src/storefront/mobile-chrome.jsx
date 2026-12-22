@@ -581,7 +581,7 @@ export function MobileChrome({ ctx, children }) {
       <NoteToast ctx={ctx} />
       {/* Recent purchases, kept off the pages where the shopper is choosing a
           size or paying — they are already doing what the note is for. */}
-      {!["product", "cart", "checkout", "confirm"].includes(ctx.page) && !kind && <PurchaseProof ctx={ctx} mobile />}
+      {!["product", "cart", "checkout", "confirm", "pay"].includes(ctx.page) && !kind && <PurchaseProof ctx={ctx} mobile />}
       <LeaveNudge ctx={ctx} />
       <ConsentBanner ctx={ctx} />
       <ChatWidget ctx={ctx} mobile />

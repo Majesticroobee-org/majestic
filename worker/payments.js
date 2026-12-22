@@ -28,7 +28,8 @@ import { releaseSignupPerk } from "./signup.js";
 import { sendMetaPurchase } from "./meta.js";
 import { emitEvent } from "./events.js";
 import { issueEarnedReward, releaseReward } from "./rewards.js";
-import { getSettings } from "./util.js";
+import { getSettings, fmtNaira, displayTime } from "./util.js";
+import { flagForReview, sendConfirmed, sendExpired } from "./transfers.js";
 
 const LIVE_API = "https://api-d.squadco.com";
 const SANDBOX_API = "https://sandbox-api-d.squadco.com";
@@ -83,7 +84,9 @@ export const CURRENCY = "NGN";
 // "held for 48 hours" the checkout promises. Long enough that an order whose
 // money landed overnight is never cancelled before staff are in. Any status
 // change in the admin (Packed, Ready, …) takes the order off the clock.
-export const TRANSFER_HOLD_HOURS = 48;
+// An order whose buyer says they have paid is off the clock too, until staff
+// answer (worker/transfers.js).
+export { TRANSFER_HOLD_HOURS } from "./transfers.js";
 
 // Card is offered only with a key that can work. A key that isn't a Squad
 // secret key at all would only fail at the last step of checkout, so until it
@@ -264,17 +267,26 @@ function chargeSettles(order, data) {
 // to touch the timeline or fire the post-purchase automation.
 export async function markPaid(env, order, data, source) {
   const db = env.DB;
+  const byHand = source.startsWith("manual:");
+  // Paid by card with a transfer reported or part-received as well: the money
+  // may have come twice, and only a look at the bank account can tell.
+  const bothWays = !byHand && (order.claimed_at || order.pay_received)
+    ? `Paid in full by card, but ${order.pay_received ? `${fmtNaira(order.pay_received)} had already arrived by transfer` : "the customer also said they had transferred the money"}. Check the bank account and refund the transfer if it's there.`
+    : null;
   const r = await db
     .prepare(
-      `UPDATE orders SET pay_status='paid', paid_at=datetime('now'), pay_channel=?, pay_expires_at=NULL
+      `UPDATE orders SET pay_status='paid', paid_at=datetime('now'), pay_channel=?, pay_expires_at=NULL,
+              claimed_at=NULL, pay_review=?, paid_by=?, pay=COALESCE(?, pay)
         WHERE no=? AND pay_status<>'paid'`
     )
-    .bind(data.channel || null, order.no)
+    // A transfer order its buyer went on to pay by card is a card order now,
+    // and not a moment before the money is in.
+    .bind(data.channel || null, bothWays, byHand ? source.slice(7) : null, byHand || isCardOrder(order) ? order.pay || null : CARD_LABEL, order.no)
     .run();
   await logPayment(db, order.no, {
     reference: data.reference, amount: data.amount, currency: data.currency,
     status: "success", channel: data.channel, source,
-    detail: r.meta.changes ? "settled" : "duplicate confirmation ignored",
+    detail: r.meta.changes ? data.detail || "settled" : "duplicate confirmation ignored",
   });
   if (!r.meta.changes) return false; // someone else settled it first
 
@@ -282,19 +294,19 @@ export async function markPaid(env, order, data, source) {
   // money is real, so the reservation is taken again and the discrepancy is
   // written where the fulfilment team will see it.
   const retaken = await retakeStock(db, order.no);
-  await db
-    .prepare("UPDATE order_events SET detail = detail || ' — payment confirmed' WHERE order_no=? AND sort=1 AND detail NOT LIKE '%payment confirmed%'")
-    .bind(order.no)
-    .run();
-  if (retaken) {
-    // It was stood down when the hold lapsed; the money says otherwise. Back
-    // into the queue, or it would sit paid-for and never be packed.
-    await db.prepare("UPDATE orders SET status='Processing' WHERE no=? AND status='Cancelled'").bind(order.no).run();
-    await db
-      .prepare("INSERT INTO order_events (order_no, step, detail, at, done, current, sort) VALUES (?, 'Payment arrived late', 'The hold had lapsed — stock re-reserved, please confirm availability.', NULL, 1, 0, 1)")
-      .bind(order.no)
-      .run();
-  }
+  // It may have been stood down when the hold lapsed; the money says
+  // otherwise. Back into the queue, or it would sit paid-for and never be packed.
+  await db.prepare("UPDATE orders SET status='Processing' WHERE no=? AND status='Cancelled'").bind(order.no).run();
+  // The timeline: the wait is over, and only now is the order confirmed. If it
+  // has already been packed, "Packed" stays the current step.
+  const at = displayTime();
+  await db.batch([
+    db.prepare("DELETE FROM order_events WHERE order_no=? AND step='Payment not completed'").bind(order.no),
+    db.prepare("UPDATE order_events SET step='Payment received', detail=?, at=?, done=1, current=0 WHERE order_no=? AND step IN ('Awaiting payment','Transfer sent','Transfer not found')")
+      .bind(retaken ? "It arrived after the deadline, so we've set your items aside again" : "", at, order.no),
+    db.prepare("UPDATE order_events SET done=1, at=?, current=CASE WHEN EXISTS (SELECT 1 FROM order_events e WHERE e.order_no=? AND e.current=1) THEN 0 ELSE 1 END WHERE order_no=? AND step='Confirmed' AND done=0")
+      .bind(at, order.no, order.no),
+  ]);
   // The purchase has earned its reward. Here rather than at checkout, because
   // an order that was placed and never paid for has earned nothing — and here
   // rather than in each payment path, because a card settlement and a bank
@@ -314,7 +326,14 @@ export async function markPaid(env, order, data, source) {
     console.error("reward issue failed for " + order.no, e);
   }
 
+  // Staff confirming a transfer is news the shopper has been waiting for, so it
+  // goes at once and in its own words; the usual thank-you then stays quiet, as
+  // it does for an order that had already been handed over.
+  const over = ["Delivered", "Collected"].includes(order.status);
+  const told = byHand && !over && (await sendConfirmed(env, order, earned));
+
   await emitEvent(env, "order_paid", {
+    skip: told || over ? ["post_purchase"] : [],
     entity: order.no,
     payload: {
       orderNo: order.no, name: order.customer, email: order.email, phone: order.phone,
@@ -332,11 +351,15 @@ export async function markPaid(env, order, data, source) {
 // confirmation so the timeline, the automation and the audit log all behave
 // identically, but it records *who* said so, because unlike a gateway callback
 // this claim has no independent evidence behind it.
-export async function markPaidManually(env, order, by) {
+export async function markPaidManually(env, order, by, received) {
+  const extra = received - (order.total - (order.pay_received || 0));
   return markPaid(
     env,
     order,
-    { reference: order.pay_ref || `manual_${order.no}`, amount: order.pay_amount || toKobo(order.total), currency: CURRENCY, channel: "manual" },
+    {
+      reference: `manual_${order.no}`, amount: toKobo(received), currency: CURRENCY, channel: "manual",
+      detail: extra > 0 ? `settled, ${fmtNaira(extra)} over` : "settled",
+    },
     `manual:${by}`
   );
 }
@@ -384,7 +407,13 @@ export async function initializePayment(env, order, origin) {
   const ref = (body.data && body.data.transaction_ref) || reference;
 
   await db
-    .prepare("UPDATE orders SET pay_ref=?, pay_amount=?, pay_expires_at=datetime('now', ?) WHERE no=?")
+    // Opening a card checkout never shortens a longer hold the shopper was
+    // promised, and never restarts the clock on a transfer they say they sent.
+    .prepare(
+      `UPDATE orders SET pay_ref=?, pay_amount=?,
+              pay_expires_at=CASE WHEN claimed_at IS NOT NULL THEN NULL ELSE MAX(COALESCE(pay_expires_at, ''), datetime('now', ?)) END
+        WHERE no=?`
+    )
     .bind(ref, amount, `+${HOLD_MINUTES} minutes`, order.no)
     .run();
   await logPayment(db, order.no, { reference: ref, amount, status: "initialized", source: "init", detail: "checkout opened" });
@@ -399,7 +428,18 @@ export async function verifyPayment(env, no) {
   if (!order) return { error: "Order not found.", status: 404 };
   if (order.pay_status === "paid") return { paid: true };
   if (!cardEnabled(env) || !order.pay_ref) return { paid: false };
-  return { paid: await settleFromGateway(env, order, "verify") };
+  return { paid: await settleAnyAttempt(env, order, "verify") };
+}
+
+// Each press of "Pay" opens a checkout with its own reference, and a shopper
+// can go back and finish an earlier one. So every checkout this order opened is
+// asked about, newest first, not only the latest.
+async function settleAnyAttempt(env, order, source) {
+  const opened = (await env.DB.prepare("SELECT reference FROM payments WHERE order_no=? AND status='initialized' ORDER BY id DESC LIMIT 6").bind(order.no).all()).results;
+  for (const ref of new Set([order.pay_ref, ...opened.map((p) => p.reference)])) {
+    if (ref && (await settleFromGateway(env, { ...order, pay_ref: ref }, source))) return true;
+  }
+  return false;
 }
 
 // Ask Squad about an order's current reference and settle it if, and only if,
@@ -412,10 +452,15 @@ async function settleFromGateway(env, order, source) {
     // A shopper who simply hasn't finished paying is the ordinary case and not
     // worth a log line; a charge that came back *wrong* very much is.
     if (data && data.status === "success") {
+      const seen = await env.DB.prepare("SELECT 1 FROM payments WHERE reference=? AND status='mismatch'").bind(order.pay_ref).first();
       await logPayment(env.DB, order.no, {
         reference: order.pay_ref, amount: data.amount, currency: data.currency,
         status: "mismatch", channel: data.channel, source, detail: verdict.why,
       });
+      // Real money, wrong amount: somebody has to decide what happens to it.
+      if (!seen) {
+        await flagForReview(env, order, `Squad took ${data.currency === CURRENCY ? fmtNaira(data.amount / 100) : `${data.amount / 100} ${data.currency}`} by card for this order, which isn't the ${fmtNaira(order.total)} it costs. Check it in Squad, then refund the customer or accept the payment.`);
+      }
     }
     return false;
   }
@@ -476,13 +521,31 @@ export async function handleWebhook(env, raw, signature) {
     (reference && (await db.prepare("SELECT * FROM orders WHERE pay_ref=?").bind(reference).first())) ||
     (meta.order_no && (await db.prepare("SELECT * FROM orders WHERE no=?").bind(String(meta.order_no)).first()));
   if (!order) return { status: 200, text: "no matching order" };
-  if (order.pay_status === "paid") return { status: 200, text: "already settled" };
+  if (order.pay_status === "paid") {
+    await checkSecondPayment(env, order, reference);
+    return { status: 200, text: "already settled" };
+  }
   // A webhook for an older attempt on an order that has since been re-opened
   // with a new reference: verify the reference the webhook names, not the
   // current one, so a payment against the first checkout still counts.
   const target = reference && reference !== order.pay_ref ? { ...order, pay_ref: reference } : order;
   const ok = await settleFromGateway(env, target, "webhook");
   return { status: 200, text: ok ? "ok" : "not settled" };
+}
+
+// A charge for an order that is already paid is usually Squad repeating itself.
+// But a shopper can pay twice: by card and by transfer, or in two open
+// checkouts. The second payment is theirs, so staff are told to give it back.
+async function checkSecondPayment(env, order, reference) {
+  if (!reference || (reference === order.pay_ref && order.pay_channel !== "manual")) return;
+  const known = await env.DB.prepare("SELECT 1 FROM payments WHERE reference=? AND status IN ('success','duplicate','mismatch')").bind(reference).first();
+  if (known) return;
+  const data = await fetchCharge(env, reference);
+  if (!data || data.status !== "success") return;
+  await logPayment(env.DB, order.no, {
+    reference, amount: data.amount, currency: data.currency, status: "duplicate", channel: data.channel, source: "webhook", detail: "paid again after the order was settled",
+  });
+  await flagForReview(env, order, `This order was already paid, and Squad has now taken another ${fmtNaira(data.amount / 100)} by card (${reference}). Refund the second payment in Squad.`);
 }
 
 // Re-open payment on an order that was placed but never paid for — the shopper
@@ -492,15 +555,17 @@ export async function resumePayment(env, order, origin) {
   if (order.pay_status === "paid") return { error: "This order is already paid." };
   if (!cardEnabled(env)) return { error: "Card payment isn't available right now." };
   if (order.status === "Cancelled") return { error: "This order was cancelled — please place a new one." };
-  const init = await initializePayment(env, order, origin);
-  if (init.error) return init;
-  await env.DB.prepare("UPDATE orders SET pay=? WHERE no=?").bind(CARD_LABEL, order.no).run();
-  return init;
+  // A card would charge the whole total again.
+  if (order.pay_received) return { error: "We've already received part of this payment. Please send the rest by bank transfer." };
+  if (order.claimed_at) return { error: "You've told us you've paid for this order. We're checking for your transfer now." };
+  // It stays a transfer order until a card payment actually succeeds: opening
+  // the card page and changing your mind must not lose the transfer.
+  return initializePayment(env, order, origin);
 }
 
 // ---- The sweep ---------------------------------------------------------
 
-// Cron: let unpaid card orders lapse and put their stock back.
+// Cron: let unpaid orders lapse and put their stock back.
 //
 // Each one is verified with the gateway first. A shopper can pay in the last
 // second before the hold runs out, and a webhook can be delayed; expiring an
@@ -511,6 +576,7 @@ export async function releaseExpiredOrders(env) {
     `SELECT * FROM orders
       WHERE pay_status='pending' AND stock_released=0 AND status='Processing'
         AND pay_expires_at IS NOT NULL AND pay_expires_at <= datetime('now')
+        AND claimed_at IS NULL AND pay_received=0 AND COALESCE(pay_review,'')=''
       LIMIT 50`
   ).all()).results;
 
@@ -518,27 +584,36 @@ export async function releaseExpiredOrders(env) {
   let rescued = 0;
   for (const order of stale) {
     if (cardEnabled(env) && order.pay_ref) {
-      if (await settleFromGateway(env, order, "sweep")) {
+      if (await settleAnyAttempt(env, order, "sweep")) {
         rescued++;
         continue;
       }
     }
+    // Cancelled in one conditional step, before anything is given back: the
+    // shopper may have pressed "I have made this transfer", or the gateway
+    // turned up money for the wrong amount, since the list was read.
+    const lapsed = await db
+      .prepare(
+        `UPDATE orders SET pay_status='expired', status='Cancelled'
+          WHERE no=? AND pay_status='pending' AND status='Processing' AND claimed_at IS NULL AND COALESCE(pay_review,'')=''`
+      )
+      .bind(order.no)
+      .run();
+    if (!lapsed.meta.changes) continue;
     await releaseStock(db, order.no);
     // A sign-up gift or reward code this order was carrying waits for the next.
     await releaseSignupPerk(db, order.no);
     if (order.reward_code) await releaseReward(db, order.reward_code, order.no);
-    await db
-      .prepare("UPDATE orders SET pay_status='expired', status='Cancelled' WHERE no=? AND pay_status='pending'")
-      .bind(order.no)
-      .run();
+    await db.prepare("UPDATE order_events SET current=0 WHERE order_no=?").bind(order.no).run();
     await db
       .prepare("INSERT INTO order_events (order_no, step, detail, at, done, current, sort) VALUES (?, 'Payment not completed', 'The order was released and the items returned to stock.', NULL, 1, 1, 9)")
       .bind(order.no)
       .run();
     await logPayment(db, order.no, {
       reference: order.pay_ref || "", amount: order.pay_amount || 0,
-      status: "expired", source: "sweep", detail: `unpaid after ${HOLD_MINUTES} minutes`,
+      status: "expired", source: "sweep", detail: "unpaid at the deadline",
     });
+    await sendExpired(env, order);
     expired++;
   }
   return { expired, rescued };

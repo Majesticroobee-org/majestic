@@ -721,7 +721,8 @@ const SECTION_KEYS = {
   editorial: ["blogHeadline", "reviewsHeadline", "blogIntro", "reviewsIntro"],
   consult: ["consultOn", "consultCalendlyUrl", "consultEyebrow", "consultHeadline", "consultIntro",
     "consultBody", "consultCtaLabel", "consultImage", "consultSeoTitle", "consultSeoDesc"],
-  contact: ["contactPhone", "contactEmail", "contactHours", "bankDetails"],
+  contact: ["contactPhone", "contactEmail", "contactHours"],
+  bank: ["bankName", "bankAccountName", "bankAccountNumber", "bankDetails", "paymentAlertEmails"],
   footer: ["footerTagline", "igUrl", "igHandle", "tiktokUrl", "facebookUrl"],
   seo: ["siteName", "siteUrl", "metaDescription", "ogImage"],
   analytics: ["ga4Id", "clarityId", "googleAdsId", "googleAdsPurchaseLabel", "metaPixelId", "tiktokPixelId", "gscVerification"],
@@ -731,6 +732,7 @@ export function SettingsPage({ ctx }) {
   const [form, setForm] = useState(null);
   const [busy, setBusy] = useState("");
   const [saved, setSaved] = useState("");
+  const [saveErr, setSaveErr] = useState({});
   useEffect(() => {
     if (ctx.settingsData && !form) setForm({ ...ctx.settingsData.settings });
   }, [ctx.settingsData]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -748,7 +750,9 @@ export function SettingsPage({ ctx }) {
       setSaved(id);
       ctx.flash("Settings saved");
       ctx.loadSettings();
-    } catch (e) { ctx.authFail(e); } finally { setBusy(""); }
+      ctx.loadPayQueue();
+      setSaveErr({});
+    } catch (e) { ctx.authFail(e); setSaveErr({ [id]: e.message }); } finally { setBusy(""); }
   };
 
   const section = { ...card, padding: 24, display: "flex", flexDirection: "column", gap: 16 };
@@ -763,6 +767,7 @@ export function SettingsPage({ ctx }) {
         {busy === id ? "Saving…" : "Save"}
       </Button>
       {saved === id && <span style={{ fontSize: 12.5, color: "#3f6b45" }}>Saved</span>}
+      {saveErr[id] && <span role="alert" style={{ fontSize: 12.5, color: "#a03d61" }}>{saveErr[id]}</span>}
     </div>
   );
   // An empty box means "keep the shipped copy", which is right — but it also
@@ -953,15 +958,24 @@ export function SettingsPage({ ctx }) {
           <Input label="Email" value={form.contactEmail || ""} onChange={set("contactEmail")} />
         </div>
         <Input label="Support hours" value={form.contactHours || ""} onChange={set("contactHours")} />
-        <Input
-          label="Bank transfer details"
-          value={form.bankDetails || ""}
-          onChange={set("bankDetails")}
-          placeholder="Majestic Roobee — 0123456789, Providus Bank"
-          hint="Shown at checkout for bank transfer"
-        />
         {sectionSave("contact")}
       </div>
+      {ctx.isSuper && (
+        <div style={{ ...section, gap: 14 }}>
+          {sectionHead("Bank transfer")}
+          <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--text-muted)", marginTop: -8 }}>
+            Customers are sent this account to pay into. Until all three are filled in, {form.bankDetails ? <>they see the older details you saved: &ldquo;{form.bankDetails}&rdquo;</> : "bank transfer isn't offered at checkout"}.
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+            <Input label="Bank" value={form.bankName || ""} onChange={set("bankName")} />
+            <Input label="Account name" value={form.bankAccountName || ""} onChange={set("bankAccountName")} />
+            <Input label="Account number" inputMode="numeric" autoComplete="off" value={form.bankAccountNumber || ""} onChange={set("bankAccountNumber")} hint="10 digits. Check it twice." />
+          </div>
+          <Input label="Who to email when a payment needs confirming" value={form.paymentAlertEmails || ""} onChange={set("paymentAlertEmails")}
+            hint="Separate addresses with commas. Leave empty to email the owners and every super admin." />
+          {sectionSave("bank")}
+        </div>
+      )}
       <div style={{ ...section, gap: 14 }}>
         {sectionHead("Footer")}
         <Textarea label="Footer tagline" value={form.footerTagline || ""} onChange={set("footerTagline")} rows={2} />
@@ -1006,6 +1020,7 @@ export function SettingsPage({ ctx }) {
           {busy === "all" ? "Saving…" : "Save all"}
         </Button>
         {saved === "all" && <span style={{ fontSize: 12, color: "#3f6b45" }}>Saved</span>}
+        {saveErr.all && <span role="alert" style={{ fontSize: 12, color: "#a03d61" }}>{saveErr.all}</span>}
       </div>
     </main>
   );

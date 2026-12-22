@@ -4,12 +4,13 @@ import { useWindowWidth, cap, fmtCurrency } from "../lib/hooks.js";
 import { Chrome } from "./chrome.jsx";
 import { MobileChrome } from "./mobile-chrome.jsx";
 import {
-  HomePage, ShopPage, ProductPage, AboutPage, CheckoutPage, ConfirmPage, TrackPage, ContactPage, InfoPage,
+  AccountNudge, HomePage, ShopPage, ProductPage, AboutPage, CheckoutPage, ConfirmPage, TrackPage, ContactPage, InfoPage,
   WishlistPage, LocationsPage, ReviewsPage, BlogPage, BlogPostPage, FaqPage, ConsultationPage,
 } from "./pages.jsx";
 import { CategoriesPage, CartPage, MobileHome, MobileShop, MobileProduct, MobileCheckout, MobileWishlist } from "./mobile-pages.jsx";
 import { AccountPage } from "./account.jsx";
 import { ReviewPage } from "./reviews.jsx";
+import { PayPage } from "./pay.jsx";
 import { pathToRoute, routeToPath } from "./router.js";
 import { consultationContent } from "../lib/consultation.js";
 import { headFor, setHead, setGscVerification } from "./seo.js";
@@ -91,6 +92,8 @@ export default function App() {
   const [postSlug, setPostSlug] = useState(initialRoute.postSlug || null);
   // The token in a review email's link — /review/<token>.
   const [reviewToken, setReviewToken] = useState(initialRoute.reviewToken || null);
+  // The token in an order's payment link — /pay/<token>.
+  const [payToken, setPayToken] = useState(initialRoute.payToken || null);
   // Privacy, terms, returns — whatever the house has written. Fetched by name,
   // because the list lives on the server and this component is built before any
   // of it has arrived.
@@ -200,7 +203,7 @@ export default function App() {
   useEffect(() => {
     if (!D || !isMobileRef.current) return;
     if ((D.locations || []).length < 2) return;
-    if (["checkout", "confirm", "review"].includes(pathToRoute().page)) return;
+    if (["checkout", "confirm", "review", "pay"].includes(pathToRoute().page)) return;
     const q = new URLSearchParams(window.location.search);
     if (q.has("recover") || q.has("psorder") || q.has("sqorder") || q.has("reset") || q.has("verify")) return;
     try {
@@ -220,30 +223,6 @@ export default function App() {
       sessionStorage.setItem("mr-visit-counted", "1");
       localStorage.setItem("mr-visits", String((parseInt(localStorage.getItem("mr-visits") || "0", 10) || 0) + 1));
     } catch { /* private windows simply never look like returning visitors */ }
-  }, []);
-
-  // Back from the card gateway: /?sqorder=MR-xxxxx (Squad may add its own
-  // reference after it; that is ignored — the server knows the reference).
-  //
-  // The URL only says which order to ask about. Whether it was paid for is the
-  // server's answer, checked against the gateway — a shopper who edits the
-  // address bar gets an unpaid order, not a receipt.
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const no = params.get("sqorder") || params.get("psorder");
-    if (!no) return;
-    window.history.replaceState(window.history.state, "", window.location.pathname);
-    let stored = null;
-    try { stored = JSON.parse(sessionStorage.getItem("mr-pending-order") || "null"); } catch {}
-    const base = stored && stored.no === no ? stored : { no, totalLabel: "", pay: "Card", payKey: "card", deliverTo: "", eta: "" };
-    api.get(`/api/squad/verify?order=${encodeURIComponent(no)}`)
-      .then((r) => setPlaced({ ...base, paid: r.paid }))
-      .catch(() => setPlaced({ ...base, paid: false }))
-      .finally(() => {
-        setCart([]);
-        setPage("confirm");
-        try { sessionStorage.removeItem("mr-pending-order"); } catch {}
-      });
   }, []);
 
   useEffect(() => {
@@ -300,6 +279,7 @@ export default function App() {
     }
     if (extra.postSlug !== undefined) setPostSlug(extra.postSlug);
     if (extra.reviewToken !== undefined) setReviewToken(extra.reviewToken);
+    if (extra.payToken !== undefined) setPayToken(extra.payToken);
     if (extra.pageSlug !== undefined) setPageSlug(extra.pageSlug);
     if (extra.productId !== undefined) {
       setProductId(extra.productId);
@@ -327,6 +307,36 @@ export default function App() {
     window.scrollTo(0, 0);
   }, []);
 
+  // Back from the card gateway: /?sqorder=MR-xxxxx (Squad may add its own
+  // reference after it; that is ignored — the server knows the reference).
+  //
+  // The URL only says which order to ask about. Whether it was paid for is the
+  // server's answer, checked against the gateway — a shopper who edits the
+  // address bar gets an unpaid order, not a receipt.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const no = params.get("sqorder") || params.get("psorder");
+    if (!no) return;
+    window.history.replaceState(window.history.state, "", window.location.pathname);
+    let stored = null;
+    try { stored = JSON.parse(sessionStorage.getItem("mr-pending-order") || "null"); } catch {}
+    const base = stored && stored.no === no ? stored : { no, totalLabel: "", pay: "Card", payKey: "card", deliverTo: "", eta: "" };
+    api.get(`/api/squad/verify?order=${encodeURIComponent(no)}`)
+      .then((r) => r.paid)
+      .catch(() => false)
+      .then((paid) => {
+        setPlaced({ ...base, paid });
+        // Paying for an earlier order says nothing about what is in the cart now.
+        if (!base.resumed) setCart([]);
+        // Not paid: the order's own page says so, keeps checking, and can take
+        // the payment again. Without its token (another browser) the
+        // confirmation page says the same and points at tracking.
+        if (!paid && base.payToken) nav("pay", { payToken: base.payToken }, { replace: true });
+        else setPage("confirm");
+        try { sessionStorage.removeItem("mr-pending-order"); } catch {}
+      });
+  }, [nav]);
+
   // Back/forward buttons
   useEffect(() => {
     const onPop = (e) => {
@@ -344,6 +354,7 @@ export default function App() {
       setFBrand(r.fBrand || "");
       setPostSlug(r.postSlug || null);
       setReviewToken(r.reviewToken || null);
+      setPayToken(r.payToken || null);
       setPageSlug(r.pageSlug || null);
       setMnav(false);
       setCartOpen(false);
@@ -886,7 +897,8 @@ export default function App() {
       infoPage: infoPage && infoPage.page ? infoPage.page : null,
     }), settings);
     trackEvent("page_view");
-    mrRecord("page_view", { path: window.location.pathname });
+    // A payment link is a key to one order, so the stream records only the page.
+    mrRecord("page_view", { path: page === "pay" ? "/pay" : window.location.pathname });
     if (product && variant) {
       trackEvent("view_item", { id: variant.sku || product.id, name: product.name, value: variant.ngn });
       mrRecord("view_item", { productId: product.id, variantId: variant.id, value: variant.ngn });
@@ -897,7 +909,10 @@ export default function App() {
       trackEvent("begin_checkout", { value: cc.total });
       mrRecord("begin_checkout", { value: cc.total });
     }
-    if (page === "confirm" && placed) {
+    // Counted once per order: a card order when it comes back paid, any other
+    // when it is placed (so not again if its buyer then pays it by card).
+    const bought = placed && !placed.counted && (page === "confirm" || (page === "pay" && placed.payToken === payToken && !placed.resumed && placed.payKey !== "card"));
+    if (bought) {
       trackEvent("purchase", { id: placed.no, value: placed.total || 0 });
       mrRecord("purchase", { value: placed.total || 0 });
     }
@@ -988,8 +1003,8 @@ export default function App() {
     if (!co.phone.trim()) return setCoErr("Enter your phone number.");
     if (co.fulfill === "delivery" && cc.shipPending) return setCoErr("Choose your delivery area.");
     if (co.fulfill === "delivery" && !co.address.trim()) return setCoErr("Enter a delivery address.");
-    if (co.pay === "card" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(co.email.trim()))
-      return setCoErr("Enter a valid email address for your receipt.");
+    if (co.pay !== "whatsapp" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(co.email.trim()))
+      return setCoErr(co.pay === "transfer" ? "Enter a valid email address. We'll send the account details and your payment deadline there." : "Enter a valid email address for your receipt.");
     setCoErr("");
     setPlacing(true);
     try {
@@ -1026,7 +1041,8 @@ export default function App() {
       setPromoMsg("");
       setReconfirm(false);
       setPlan(null);
-      nav("confirm");
+      // Placed, not confirmed: this page says what to pay, where and by when.
+      nav("pay", { payToken: r.order.payToken });
       api.get("/api/store").then(setD).catch(() => {}); // refresh stock
     } catch (e) {
       // The server plans the delivery itself and refuses one the shopper hasn't
@@ -1038,18 +1054,6 @@ export default function App() {
       setPlacing(false);
     }
   }, [co, cc.shipPending, city, cart, promoInfo, plan, reconfirm, settings.contactPhone, nav, consent]);
-
-  // Finish paying for an order that was placed but never settled — from the
-  // confirmation screen or from order tracking.
-  const payNow = useCallback(async (no, contact) => {
-    try {
-      const r = await api.post(`/api/orders/${encodeURIComponent(no)}/pay`, { contact });
-      if (r.payUrl) window.location.href = r.payUrl;
-    } catch (e) {
-      setTrack((t) => ({ ...t, err: e.message }));
-      setCoErr(e.message);
-    }
-  }, []);
 
   const doTrack = useCallback(async () => {
     const no = track.no.trim().toUpperCase();
@@ -1136,7 +1140,7 @@ export default function App() {
     collections, segments, deals, dailyDeal, brands, testimonials, latestPosts, refreshStore,
     search, setSearch, fCat, setFCat, fCol, setFCol, fScope, setFScope, fSort, setFSort,
     fSeg, setFSeg, fBrand, setFBrand,
-    reviewToken,
+    reviewToken, payToken,
     blog, blogTag, setBlogTag, post, postSlug, pageSlug, infoPage, pages: D ? (D.pages || []) : [],
     // The Perfume Studio's consultation page, resolved once here so the page,
     // the floating button and the footer all read one answer to "is the studio
@@ -1153,7 +1157,7 @@ export default function App() {
     recentIds: recentlyViewed(),
     clearRecent: () => { clearRecent(); setMeasureTick((n) => n + 1); },
     alsoViewed: D ? (D.alsoViewed || {}) : {},
-    plan, planning, reconfirm, clearPromo, payNow,
+    plan, planning, reconfirm, clearPromo,
     productId, prVariantId, setPrVariantId, prSku, setPrSku, prQty, setPrQty,
     co, setCo, promoInfo, promoMsg, applyPromo, coErr, placing, placeOrder, placed,
     track, setTrack, doTrack,
@@ -1207,6 +1211,7 @@ export default function App() {
     page === "post" ? <BlogPostPage ctx={ctx} /> :
     page === "consultation" ? <ConsultationPage ctx={ctx} /> :
     page === "review" ? <ReviewPage ctx={ctx} /> :
+    page === "pay" ? <PayPage key={payToken} ctx={{ ...ctx, accountNudge: <AccountNudge ctx={ctx} /> }} /> :
     isMobile ? <MobileHome ctx={ctx} /> : <HomePage ctx={ctx} />;
 
   // A phone gets its own chrome — tab bar, sheets, pinned actions — around the

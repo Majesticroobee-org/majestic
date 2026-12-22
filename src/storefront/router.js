@@ -37,6 +37,8 @@ export function pathToRoute(pathname = window.location.pathname, search = window
   }
   // The page a review email's stars open: what was in the order, to rate.
   if (parts[0] === "review" && parts[1]) return { page: "review", reviewToken: decodeURIComponent(parts[1]) };
+  // An order's own payment page, from its emails (pay.jsx).
+  if (parts[0] === "pay" && parts[1]) return { page: "pay", payToken: decodeURIComponent(parts[1]) };
   if (parts[0] === "blog") {
     return parts[1] ? { page: "post", postSlug: decodeURIComponent(parts[1]) } : { page: "blog" };
   }
@@ -86,6 +88,7 @@ export function routeToPath(page, extra = {}) {
     return extra.prSku ? `${base}?variant=${encodeURIComponent(extra.prSku)}` : base;
   }
   if (page === "review" && extra.reviewToken) return `/review/${encodeURIComponent(extra.reviewToken)}`;
+  if (page === "pay" && extra.payToken) return `/pay/${encodeURIComponent(extra.payToken)}`;
   if (page === "post" && extra.postSlug) return `/blog/${encodeURIComponent(extra.postSlug)}`;
   if (page === "info") return extra.pageSlug ? `/${encodeURIComponent(extra.pageSlug)}` : "/";
   if (page === "post") return "/blog";

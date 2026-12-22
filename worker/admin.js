@@ -13,6 +13,8 @@ import { channelOf } from "./attribution.js";
 import { purchaseEvent, postEvents } from "./meta.js";
 import { rebuildAffinity } from "./affinity.js";
 import { markPaidManually, releaseExpiredOrders, squadMode, isCardOrder, releaseStock, retakeStock, testSquad } from "./payments.js";
+import { paymentQueue, transferNotFound, staffRecipients, amountDue, alertStaff, TRANSFER_HOLD_HOURS } from "./transfers.js";
+import { bankAccount, bankLines, accountNumberOk } from "../src/lib/bank.js";
 import { releaseReward } from "./rewards.js";
 import { clientIp, loginBuckets, checkThrottle, recordFailure, clearFailures, lockedMessage } from "./ratelimit.js";
 import { parseEmbed, embedUrlFor, dealIsLive, pickDailyDeal, resolveDailyDeal } from "./merch.js";
@@ -141,6 +143,14 @@ function effectiveScope(c, requested) {
   const a = c.get("admin");
   if (a.role !== "super") return a.scope || "all";
   return requested;
+}
+
+/** Who is signed in, by name, for the record of who confirmed what. */
+async function staffName(c) {
+  const a = c.get("admin");
+  if (!a.uid) return a.email || "Owner";
+  const u = await c.env.DB.prepare("SELECT name, username FROM admin_users WHERE id=?").bind(a.uid).first();
+  return (u && (u.name || u.username)) || `admin #${a.uid}`;
 }
 
 // ---- Current account (self-service) ----
@@ -1046,6 +1056,9 @@ admin.post("/inquiries/:id/status", async (c) => {
   return c.json({ ok: true });
 });
 
+const naira = (n) => "₦" + Number(n || 0).toLocaleString("en-US");
+// Once an order is at one of these, the goods have left the shop.
+const LEFT_THE_SHOP = ["In transit", "Delivered", "Collected"];
 const ORDER_STATUSES = ["Processing", "Packed", "In transit", "Ready for pickup", "Delivered", "Collected", "Cancelled"];
 
 admin.patch("/orders/:no", async (c) => {
@@ -1063,9 +1076,35 @@ admin.patch("/orders/:no", async (c) => {
       (await db.prepare("SELECT 1 FROM order_shipments WHERE order_no=? AND location_id=?").bind(no, me.scope).first());
     if (!mine) return c.json({ error: "That order belongs to another store." }, 403);
   }
+  // Goods never leave the shop unpaid. It can be packed and put aside, but
+  // sending it out or handing it over waits for the money. An order that had
+  // already gone out can still be moved along.
+  if (order.pay_status !== "paid" && LEFT_THE_SHOP.includes(status) && !LEFT_THE_SHOP.includes(order.status)) {
+    return c.json({
+      error: `${no} hasn't been paid for yet, so it can't be marked "${status}". ${me.role === "super" ? "Confirm the payment first, in Payments." : "Ask an owner to confirm the payment first."}`,
+      unpaid: true,
+    }, 409);
+  }
   // Any decision about the order takes it off the unpaid-hold clock, so the
-  // sweep never cancels something staff are already handling.
-  await db.prepare("UPDATE orders SET status=?, pay_expires_at=CASE WHEN pay_status='paid' THEN pay_expires_at ELSE NULL END WHERE no=?").bind(status, no).run();
+  // sweep never cancels something staff are already handling. Putting an unpaid
+  // order back to Processing (or bringing it back from Cancelled) starts a
+  // fresh clock, or it would hold its stock forever.
+  const restart = status === "Processing" && order.pay_status !== "paid" && !order.claimed_at;
+  await db.prepare(
+    `UPDATE orders SET status=?1,
+            pay_expires_at=CASE WHEN pay_status='paid' THEN pay_expires_at WHEN ?2 THEN datetime('now', ?3) ELSE NULL END,
+            pay_status=CASE WHEN ?2 THEN 'pending' ELSE pay_status END,
+            pay_reminded=CASE WHEN ?2 THEN 0 ELSE pay_reminded END
+      WHERE no=?4`
+  ).bind(status, restart ? 1 : 0, `+${TRANSFER_HOLD_HOURS} hours`, no).run();
+  // Cancelling an order that was paid for leaves a refund owing. It stays in
+  // Payments until someone says it has been made.
+  if (status === "Cancelled" && order.status !== "Cancelled" && (order.pay_status === "paid" || order.pay_received)) {
+    await db.prepare("UPDATE orders SET pay_review=? WHERE no=?")
+      .bind(`Cancelled after ${naira(order.pay_status === "paid" ? order.total : order.pay_received)} was received. Refund the customer.`, no).run();
+  } else if (order.status === "Cancelled" && status !== "Cancelled" && /^Cancelled after|cancelled order/.test(order.pay_review || "")) {
+    await db.prepare("UPDATE orders SET pay_review=NULL WHERE no=?").bind(no).run();
+  }
   // The first time it reaches the shopper is when the review email's clock
   // starts (worker/reviews.js).
   if (status === "Cancelled" && order.status !== "Cancelled") {
@@ -1122,7 +1161,7 @@ admin.get("/settings", async (c) => {
 // to, the booking page), what runs on every page (analytics and ad tags), and
 // the ERP link — whose address is where the ERP credentials are sent.
 const SUPER_ONLY_SETTINGS = new Set([
-  "bankDetails", "siteUrl", "contactPhone", "contactEmail", "ngnPerUsd",
+  "bankDetails", "bankName", "bankAccountName", "bankAccountNumber", "paymentAlertEmails", "siteUrl", "contactPhone", "contactEmail", "ngnPerUsd",
   "crossCityShipNGN", "crossCityEta", "freeShipAbujaOver", "freeShipCity",
   "ga4Id", "metaPixelId", "tiktokPixelId", "googleAdsId", "googleAdsPurchaseLabel", "clarityId", "gscVerification",
   "insightsOn", "insightsRetainDays", "nudgeCode",
@@ -1173,7 +1212,10 @@ admin.put("/settings", async (c) => {
     // Where a bank-transfer shopper is told to send the money. Empty until the
     // house fills it in, and the transfer option says so rather than inventing
     // an account number.
-    "bankDetails",
+    "bankDetails", "bankName", "bankAccountName", "bankAccountNumber",
+    // Who is emailed when a payment needs confirming. Empty means the owners
+    // and every super admin. Never sent to the storefront (worker/shop.js).
+    "paymentAlertEmails",
     // Merchandising: how long a product reads as new, how far back the best
     // seller count looks, and whether the storefront shows live purchases.
     "newArrivalDays", "bestSellerDays", "purchasePopups", "purchasePopupDays", "purchasePopupHours", "purchasePopupIntervalMs",
@@ -1225,7 +1267,19 @@ admin.put("/settings", async (c) => {
     if (!isSuper && SUPER_ONLY_SETTINGS.has(k)) continue;
     patch[k] = settings[k];
   }
+  if (patch.bankAccountNumber !== undefined) {
+    if (!accountNumberOk(patch.bankAccountNumber)) return c.json({ error: "The account number should be 10 digits." }, 400);
+    patch.bankAccountNumber = String(patch.bankAccountNumber).replace(/\D/g, "");
+  }
+  const before = bankLines(bankAccount(await getSettings(db))).join("\n");
   const next = await putSettings(db, patch);
+  // Every transfer goes to this account, so the owners hear of any change to
+  // it — which is how a change nobody meant to make gets noticed.
+  const after = bankLines(bankAccount(next)).join("\n");
+  if (after !== before) {
+    await alertStaff(c.env, "The shop's bank account details were changed",
+      `Customers paying by bank transfer are now shown:\n\n${after || "No account (bank transfer is switched off at checkout)"}\n\nChanged by ${await staffName(c)}. If this wasn't expected, sign in to the admin, open Settings and correct it straight away.`);
+  }
   if (Array.isArray(locations)) {
     const known = (await allLocations(db)).map((l) => l.id);
     await db.batch(locations
@@ -2483,18 +2537,71 @@ admin.post("/payments/sweep", requireSuper, async (c) => {
   return c.json(await releaseExpiredOrders(c.env));
 });
 
+// Everything waiting on a person: transfers to confirm, payments to look into,
+// orders still unpaid (worker/transfers.js). A manager sees their own store's.
+admin.get("/payments/queue", async (c) => {
+  const settings = await getSettings(c.env.DB);
+  const isSuper = c.get("admin").role === "super";
+  const queue = await paymentQueue(c.env, scopeFilter(effectiveScope(c, c.req.query("scope") || "all")));
+  return c.json({
+    ...queue,
+    canConfirm: isSuper,
+    bank: bankAccount(settings),
+    // Said on the page, because an alert that reaches nobody looks exactly like
+    // a quiet day.
+    alerts: { on: emailConfig(c.env).connected, to: isSuper ? await staffRecipients(c.env, settings) : [] },
+  }, 200, { "cache-control": "no-store" });
+});
+
+const orderForPayment = (c) =>
+  c.env.DB.prepare("SELECT * FROM orders WHERE no=?").bind(String(c.req.param("no") || "").toUpperCase()).first();
+
 // Settle a bank-transfer or WhatsApp order by hand, once the money has landed.
-// Deliberately not available for card orders: those are settled by the gateway,
-// and a human marking one paid would be inventing a payment.
+// The amount seen in the account is typed in and checked here, so confirming
+// the wrong row, or a transfer that came up short, is caught before it counts.
+//
+// Not for card orders: those are settled by the gateway, and a human marking
+// one paid would be inventing a payment. The exception is one Squad says took
+// real money for the wrong amount, which is waiting on exactly this decision.
 admin.post("/orders/:no/mark-paid", requireSuper, async (c) => {
-  const db = c.env.DB;
-  const no = String(c.req.param("no") || "").toUpperCase();
-  const order = await db.prepare("SELECT * FROM orders WHERE no=?").bind(no).first();
+  const order = await orderForPayment(c);
+  if (!order) return c.json({ error: "Order not found." }, 404);
+  const accepting = isCardOrder(order) && !!order.pay_review && order.pay_status !== "paid";
+  if (isCardOrder(order) && !accepting) return c.json({ error: "Card orders are settled by the card gateway, not by hand." }, 400);
+  if (order.pay_status === "paid") return c.json({ ok: true, already: true });
+  const { amount } = await c.req.json().catch(() => ({}));
+  const due = amountDue(order);
+  const got = accepting ? due : Math.round(Number(amount));
+  if (!Number.isFinite(got) || got <= 0) return c.json({ error: "Enter the amount you can see in the account." }, 400);
+  if (got < due) {
+    return c.json({ error: `${naira(got)} is ${naira(due - got)} short of the ${naira(due)} due. Choose "Part of it arrived" to ask the customer for the rest.`, short: true }, 409);
+  }
+  const settled = await markPaidManually(c.env, order, await staffName(c), got);
+  return c.json({ ok: true, already: !settled, revived: order.status === "Cancelled", over: got - due });
+});
+
+// Staff looked and it isn't there, or only part of it is.
+admin.post("/orders/:no/not-received", requireSuper, async (c) => {
+  const order = await orderForPayment(c);
   if (!order) return c.json({ error: "Order not found." }, 404);
   if (isCardOrder(order)) return c.json({ error: "Card orders are settled by the card gateway, not by hand." }, 400);
-  if (order.pay_status === "paid") return c.json({ ok: true, already: true });
-  const who = c.get("admin");
-  await markPaidManually(c.env, order, who.name || who.username || `admin #${who.uid}`);
+  if (order.pay_status === "paid") return c.json({ error: "This order is already marked as paid." }, 409);
+  const { received } = await c.req.json().catch(() => ({}));
+  const r = await transferNotFound(c.env, order, { received, by: await staffName(c) });
+  return r.error ? c.json({ error: r.error }, 400) : c.json(r);
+});
+
+// A payment that needed a person (a refund, a second charge) has been dealt with.
+admin.post("/orders/:no/review-done", requireSuper, async (c) => {
+  const order = await orderForPayment(c);
+  if (!order) return c.json({ error: "Order not found." }, 404);
+  if (!order.pay_review) return c.json({ ok: true, already: true });
+  const db = c.env.DB;
+  await db.batch([
+    db.prepare("UPDATE orders SET pay_review=NULL WHERE no=?").bind(order.no),
+    db.prepare("INSERT INTO payments (order_no, reference, amount, currency, status, channel, source, detail) VALUES (?, '', 0, 'NGN', 'resolved', NULL, ?, ?)")
+      .bind(order.no, `manual:${await staffName(c)}`, `dealt with: ${order.pay_review}`.slice(0, 300)),
+  ]);
   return c.json({ ok: true });
 });
 

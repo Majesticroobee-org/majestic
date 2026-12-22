@@ -13,6 +13,7 @@ import { GoLivePage } from "./golive.jsx";
 import { HomePageAdmin } from "./home-page.jsx";
 import { InsightsPage } from "./insights.jsx";
 import { DeliveryPage } from "./delivery.jsx";
+import { PaymentsPage } from "./payments.jsx";
 import { catTree, catPath } from "../lib/categories.js";
 
 // The categories the shop was seeded with, kept only as a label of last resort:
@@ -47,6 +48,7 @@ export const statusBadge = (st) => ({
 
 const PAGES = [
   { id: "dash", label: "Dashboard" },
+  { id: "payments", label: "Payments" },
   { id: "insights", label: "Insights" },
   { id: "inv", label: "Inventory" },
   { id: "delivery", label: "Delivery" },
@@ -266,6 +268,8 @@ export default function App() {
   // store. The inventory screen must colour a cell by the same rule the alert
   // fires on, so it reads this rather than re-deriving it from one number.
   const [stockHealth, setStockHealth] = useState(null);
+  // Payments waiting on a person (worker/transfers.js).
+  const [payQueue, setPayQueue] = useState(null);
   const [toast, setToast] = useState("");
   const [me, setMe] = useState(null);
   const narrow = useWindowWidth() < NARROW;
@@ -348,6 +352,20 @@ export default function App() {
     api.get("/api/admin/stock/health", token).then(setStockHealth).catch(authFail);
   }, [token, authFail]);
 
+  const loadPayQueue = useCallback(() => {
+    if (!token) return;
+    api.get(`/api/admin/payments/queue?scope=${scope}`, token).then(setPayQueue).catch(authFail);
+  }, [token, scope, authFail]);
+  // Asked again every minute on whatever page is open, so a transfer to confirm
+  // shows on the menu without anybody having to go and look for it.
+  useEffect(() => {
+    loadPayQueue();
+    const tick = () => { if (document.visibilityState === "visible") loadPayQueue(); };
+    const t = setInterval(tick, 60000);
+    document.addEventListener("visibilitychange", tick);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", tick); };
+  }, [loadPayQueue]);
+
   useEffect(() => {
     if (!token) return;
     loadOverview();
@@ -389,6 +407,8 @@ export default function App() {
     return t === undefined || t === null ? TH : t;
   };
   const openInq = showArchived ? 0 : inquiries.filter((q) => q.status !== "Resolved").length;
+  const openPay = payQueue ? payQueue.toConfirm.length + payQueue.review.length : 0;
+  const badges = { inq: openInq, payments: openPay };
   const isSuper = !me || me.role === "super";
   const openStores = locations.filter((l) => l.active);
   const scopeStore = locations.find((l) => l.id === scope);
@@ -401,7 +421,7 @@ export default function App() {
 
   const ctx = {
     token, page, setPage: goPage, scope, setScope, scopeLabel, TH, lowLine, stockHealth, loadStockHealth, me, loadMe, isSuper,
-    overview, products, promos, campaigns, inquiries, settingsData,
+    overview, products, promos, campaigns, inquiries, settingsData, payQueue, loadPayQueue, openPay,
     locations, openStores, collections, inqCounts, showArchived, setShowArchived, pages, loadPages,
     categories, deals, posts, testimonials,
     // Category labels come from the live table; CAT_LABELS is only the fallback
@@ -464,8 +484,8 @@ export default function App() {
               <button key={p.id} onClick={() => goPage(p.id)} style={{ display: "flex", alignItems: "center", gap: 12, textAlign: "left", fontFamily: "var(--font-sans)", fontSize: 13.5, fontWeight: 500, padding: "11px 14px", borderRadius: "var(--radius-md)", border: "none", cursor: "pointer", background: on ? "rgba(255,255,255,0.1)" : "transparent", color: on ? "var(--mr-cream)" : "var(--text-on-dark-muted)", transition: "background var(--dur-fast) var(--ease-standard)" }}>
                 <span style={{ width: 6, height: 6, borderRadius: "50%", background: on ? "var(--accent-gold)" : "transparent" }} />
                 {p.label}
-                {p.id === "inq" && openInq > 0 && (
-                  <span style={{ marginLeft: "auto", background: "var(--accent-gold)", color: "var(--mr-purple-950)", fontSize: 10.5, fontWeight: 600, padding: "2px 8px", borderRadius: "var(--radius-pill)" }}>{openInq}</span>
+                {badges[p.id] > 0 && (
+                  <span style={{ marginLeft: "auto", background: "var(--accent-gold)", color: "var(--mr-purple-950)", fontSize: 10.5, fontWeight: 600, padding: "2px 8px", borderRadius: "var(--radius-pill)" }}>{badges[p.id]}</span>
                 )}
               </button>
             );
@@ -484,7 +504,7 @@ export default function App() {
           {narrow && (
             <button onClick={() => setNavOpen(true)} aria-label="Menu" aria-expanded={navOpen} style={{ width: 44, height: 44, flex: "none", background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--mr-purple-900)", padding: 0, position: "relative" }}>
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7" /><line x1="4" y1="12" x2="20" y2="12" /><line x1="4" y1="17" x2="20" y2="17" /></svg>
-              {openInq > 0 && <span style={{ position: "absolute", top: 8, right: 7, width: 8, height: 8, borderRadius: "50%", background: "var(--accent-gold)" }} />}
+              {openInq + openPay > 0 && <span style={{ position: "absolute", top: 8, right: 7, width: 8, height: 8, borderRadius: "50%", background: "var(--accent-gold)" }} />}
             </button>
           )}
           <h1 style={{ fontFamily: "var(--font-display)", fontSize: narrow ? 19 : 21, color: "var(--text-strong)", margin: 0, letterSpacing: "var(--ls-heading)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}>{title}</h1>
@@ -507,6 +527,7 @@ export default function App() {
         )}
 
         {activePage === "dash" && <Dashboard ctx={ctx} />}
+        {activePage === "payments" && <PaymentsPage ctx={ctx} />}
         {activePage === "inv" && <Inventory ctx={ctx} />}
         {activePage === "delivery" && <DeliveryPage ctx={ctx} />}
         {activePage === "cat" && <Catalogue ctx={ctx} />}

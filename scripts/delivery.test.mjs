@@ -104,7 +104,7 @@ const lagosT = await issueToken("test-secret", { typ: "admin", uid: 41, role: "m
 // Prices pinned, and no daily deal to move them, so the free-delivery lines
 // below are crossed exactly where the test says.
 const site = JSON.parse(row("SELECT value FROM settings WHERE key='site'").value);
-sqlite.prepare("UPDATE settings SET value=? WHERE key='site'").run(JSON.stringify({ ...site, dailyDealOn: false }));
+sqlite.prepare("UPDATE settings SET value=? WHERE key='site'").run(JSON.stringify({ ...site, dailyDealOn: false, bankDetails: "Test Bank, 0000000000" }));
 const dyn = row("SELECT id FROM variants WHERE product_id='dynasty' AND size='50ml'").id;
 const far = row("SELECT v.id, v.product_id FROM variants v JOIN products p ON p.id = v.product_id WHERE p.live=1 AND v.product_id<>'dynasty' ORDER BY v.id LIMIT 1");
 sqlite.prepare("UPDATE variants SET price_ngn=50000 WHERE id IN (?, ?)").run(dyn, far.id);
@@ -116,7 +116,7 @@ let n = 0;
 const order = (body = {}) => call(shop, "/orders", {
   method: "POST",
   body: {
-    customer: { name: "Ada Okafor", phone: `0803000${String(++n).padStart(4, "0")}`, address: "12 Palm Close" },
+    customer: { name: "Ada Okafor", phone: `0803000${String(++n).padStart(4, "0")}`, email: "ada@example.com", address: "12 Palm Close" },
     city: "abuja", fulfill: "delivery", pay: "transfer", items: cart(), ...body,
   },
 });

@@ -16,12 +16,12 @@
 
 const RULES = [
   // Placing and paying for orders — each one takes stock off the shelf.
-  { method: "POST", re: /^\/api\/orders(\/[^/]+\/pay)?$/, binding: "RL_CHECKOUT", key: "checkout" },
+  { method: "POST", re: /^\/api\/(orders(\/[^/]+\/pay)?|pay\/[^/]+\/(claim|card))$/, binding: "RL_CHECKOUT", key: "checkout" },
   // Forms that write a row or send an email.
   { method: "POST", re: /^\/api\/(leads|inquiries(\/\d+\/messages)?|waitlist|account\/register|reviews\/request\/[^/]+)$/, binding: "RL_FORMS", key: "forms" },
   // Look-ups someone could use to guess at orders, codes or carts — and the
   // payment check, which calls out to Squad on every hit.
-  { method: "GET", re: /^\/api\/(orders\/track|squad\/verify|cart\/recover)$/, binding: "RL_LOOKUP", key: "lookup" },
+  { method: "GET", re: /^\/api\/(orders\/track|pay\/[^/]+|squad\/verify|cart\/recover)$/, binding: "RL_LOOKUP", key: "lookup" },
   { method: "POST", re: /^\/api\/(promos\/validate|checkouts\/activity|fulfilment\/quote)$/, binding: "RL_LOOKUP", key: "lookup" },
 ];
 

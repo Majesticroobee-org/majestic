@@ -348,8 +348,9 @@ export function headFor({
     categories: { title: `Shop by Category | ${siteName}`, path: "/shop/categories", desc: "Perfumes, perfume oils, body mists, feminine care, home fragrance, wellness and gift sets." },
     cart: { title: `Cart | ${siteName}`, path: "/cart", desc: "", noindex: true },
     review: { title: `Rate Your Order | ${siteName}`, path: "/review", desc: "", noindex: true },
+    pay: { title: `Pay for Your Order | ${siteName}`, path: "/pay", desc: "", noindex: true },
     checkout: { title: `Checkout | ${siteName}`, path: "/checkout", desc: "", noindex: true },
-    confirm: { title: `Order Confirmed | ${siteName}`, path: "/confirm", desc: "", noindex: true },
+    confirm: { title: `Your Order | ${siteName}`, path: "/confirm", desc: "", noindex: true },
   }[page] || { title: siteName, path: "/", desc: baseDesc };
 
   return plain(pageMeta.title, pageMeta.path, pageMeta.desc || baseDesc, {

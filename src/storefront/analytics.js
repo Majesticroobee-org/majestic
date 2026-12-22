@@ -97,7 +97,8 @@ export function track(event, params = {}) {
   const gItems = items.map((it) => ({ item_id: it.id, item_name: it.name, price: it.price, quantity: it.qty || 1 }));
 
   if (window.gtag) {
-    if (event === "page_view") window.gtag("event", "page_view", { page_location: location.href, page_title: document.title });
+    // A payment link is a key to one order: report the page, not the key.
+    if (event === "page_view") window.gtag("event", "page_view", { page_location: location.href.replace(/\/pay\/[^/?#]+/, "/pay"), page_title: document.title });
     else window.gtag("event", event, { currency, value, items: gItems });
     if (event === "purchase" && cfg.googleAdsId && cfg.googleAdsPurchaseLabel) {
       window.gtag("event", "conversion", { send_to: `${cfg.googleAdsId}/${cfg.googleAdsPurchaseLabel}`, value, currency, transaction_id: id || "" });
