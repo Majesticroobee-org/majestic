@@ -63,14 +63,14 @@ run("INSERT INTO admin_users (id, username, name, role, scope, pass_hash, pass_s
 const lagosT = await issueToken("test-secret", { typ: "admin", uid: 51, role: "manager", scope: "lagos" });
 
 const site = JSON.parse(row("SELECT value FROM settings WHERE key='site'").value);
-run("UPDATE settings SET value=? WHERE key='site'", JSON.stringify({ ...site, dailyDealOn: false, signupPerkOn: false }));
+run("UPDATE settings SET value=? WHERE key='site'", JSON.stringify({ ...site, dailyDealOn: false, signupPerkOn: false, bankDetails: "Test Bank, 0000000000" }));
 const v = row("SELECT v.id, v.product_id FROM variants v JOIN products p ON p.id=v.product_id WHERE p.live=1 AND v.active=1 ORDER BY v.id LIMIT 1");
 run("UPDATE variants SET price_ngn=10000 WHERE id=?", v.id);
 run("UPDATE stock SET qty = CASE WHEN location_id='lagos' THEN 1 ELSE 0 END WHERE variant_id=?", v.id);
 const stockOf = () => row("SELECT qty FROM stock WHERE variant_id=? AND location_id='lagos'", v.id).qty;
 let n = 0;
 const order = (over = {}) => call("/orders", { method: "POST", body: {
-  customer: { name: "Ada Okafor", phone: `0803100${String(++n).padStart(4, "0")}`, email: over.email || "", address: "1 Palm Close" },
+  customer: { name: "Ada Okafor", phone: `0803100${String(++n).padStart(4, "0")}`, email: over.email || `buyer${n}@example.com`, address: "1 Palm Close" },
   city: "lagos", fulfill: "collect", pay: "transfer", items: [{ productId: v.product_id, variantId: v.id, qty: 1 }], acceptSplit: true, ...over,
 } });
 

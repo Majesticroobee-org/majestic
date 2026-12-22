@@ -68,9 +68,10 @@ async function enqueue(env, automation, eventId, payload, scheduledAt) {
   await env.DB.prepare("UPDATE automations SET runs = runs + 1 WHERE id=?").bind(automation.id).run();
 }
 
-async function enqueueAutomations(env, type, eventId, payload) {
+async function enqueueAutomations(env, type, eventId, payload, skip = []) {
   const autos = (await env.DB.prepare("SELECT * FROM automations WHERE enabled=1 AND trigger=?").bind(type).all()).results;
   for (const a of autos) {
+    if (skip.includes(a.id)) continue;
     if (type === "product_restocked") {
       // one run per waiting shopper, then clear them
       const waiters = (await env.DB.prepare("SELECT * FROM stock_waitlist WHERE product_id=? AND notified=0").bind(payload.productId).all()).results;
@@ -84,12 +85,14 @@ async function enqueueAutomations(env, type, eventId, payload) {
   }
 }
 
-export async function emitEvent(env, type, { entity = null, payload = {}, ctx } = {}) {
+// `skip` names automations that must not run for this event, because the email
+// they would send has already gone out in a better form.
+export async function emitEvent(env, type, { entity = null, payload = {}, ctx, skip = [] } = {}) {
   const r = await env.DB.prepare("INSERT INTO events (type, entity, payload) VALUES (?, ?, ?)").bind(type, entity, JSON.stringify(payload)).run();
   const eventId = r.meta.last_row_id;
   const work = (async () => {
     try { await deliverWebhooks(env, type, { id: eventId, entity, payload }); } catch {}
-    try { await enqueueAutomations(env, type, eventId, payload); } catch {}
+    try { await enqueueAutomations(env, type, eventId, payload, skip); } catch {}
   })();
   if (ctx && ctx.waitUntil) ctx.waitUntil(work); else await work;
   return eventId;
@@ -119,6 +122,36 @@ export async function sendTransactional(env, { to, subject, body, kind = "transa
     "INSERT INTO automation_runs (automation_id, recipient, subject, body, status, detail, processed_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'))"
   ).bind(kind, recipient, subject, kept, outcome.sent ? "sent" : "queued", outcome.detail).run();
   return outcome;
+}
+
+/**
+ * Send one automation's email now, with wording composed by the caller.
+ *
+ * "Here is our account number" is no use fifteen minutes later, so it doesn't
+ * wait for the cron. It is still an outbox row under its automation: the admin
+ * can see it and switch it off, and a send that fails for a passing reason is
+ * left pending for the next cron. The row's id is Resend's idempotency key, so
+ * the two can never both deliver it.
+ *
+ * Returns the outcome, or null when that automation is off. Never throws: no
+ * order or payment is ever held up by an email.
+ */
+export async function sendAutomation(env, id, { to, subject, body }) {
+  try {
+    const a = await env.DB.prepare("SELECT * FROM automations WHERE id=?").bind(id).first();
+    if (!a || !a.enabled) return null;
+    const r = await env.DB.prepare(
+      "INSERT INTO automation_runs (automation_id, recipient, subject, body, status) VALUES (?, ?, ?, ?, 'pending')"
+    ).bind(id, to, subject, body).run();
+    await env.DB.prepare("UPDATE automations SET runs = runs + 1 WHERE id=?").bind(id).run();
+    const run = { id: r.meta.last_row_id, recipient: to, subject, body, detail: "" };
+    const { status, detail } = await dispatchRun(env, run, { id, action: a.action });
+    await env.DB.prepare("UPDATE automation_runs SET status=?, detail=?, processed_at=datetime('now') WHERE id=?").bind(status, detail, run.id).run();
+    return { status, detail };
+  } catch (e) {
+    console.error(`automation ${id} failed`, e);
+    return { status: "error", detail: String(e.message || e) };
+  }
 }
 
 // Dispatch a single outbox run. Email goes through Resend (worker/email.js);

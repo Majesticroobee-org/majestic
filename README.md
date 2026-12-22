@@ -160,6 +160,35 @@ Measured locally (one Worker process, 200 concurrent simulated shoppers):
 before this work. 40 simultaneous orders for 5 bottles: exactly 5 orders,
 stock 0, unique order numbers.
 
+## Bank transfers
+
+Nobody but a person looking at the bank account can say a transfer arrived, so
+`worker/transfers.js` makes sure a person always does.
+
+1. **Placed.** The order is *not* confirmed. The shopper lands on their own
+   payment page, `/pay/<token>`: amount, account, reference and a 48-hour
+   deadline, with the same details by email.
+2. **Reminded** by email a day before the deadline and again three hours before.
+3. **"I have made this transfer."** Staff are emailed at once and the deadline
+   stops: an order somebody says they paid for is never cancelled by the clock.
+   Unanswered, staff are emailed again after an hour and then every three,
+   8am to 8pm Lagos time.
+4. **Admin → Payments.** A super admin types the amount they can see in the
+   account. Enough confirms the order and emails the shopper; short, or not
+   there, tells the shopper so and gives them another 24 hours.
+5. **Nobody paid.** The order is cancelled, the stock goes back, and the email
+   says how to tell us if the money was in fact sent.
+
+WhatsApp orders follow the same path. An unpaid order can be packed but not
+sent out, delivered or collected.
+
+**Before it works live:** fill in *Admin → Settings → Bank transfer* (with no
+account saved, checkout doesn't offer transfer), and have email connected
+(`RESEND_API_KEY`). Alerts go to the addresses set there, or else to
+`STAFF_EMAILS` and every active super admin. Each email can be switched off
+under *Admin → Integrations*. The account number belongs in Settings, never in
+this repository.
+
 ## Card payments — Squad
 
 Card, bank, USSD and transfer payments go through **Squad** (squadco.com, by

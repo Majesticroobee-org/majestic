@@ -6,6 +6,7 @@ import { v1, handleMcp } from "./integrations.js";
 import { runScheduled } from "./events.js";
 import { reviews, queueReviewRequests } from "./reviews.js";
 import { releaseExpiredOrders } from "./payments.js";
+import { remindUnpaid, nudgeStaff } from "./transfers.js";
 import { sweepStock } from "./inventory.js";
 import { rollup } from "./insights.js";
 import { rebuildAffinity } from "./affinity.js";
@@ -78,6 +79,7 @@ app.get("/robots.txt", (c) => {
     "Disallow: /cart",
     "Disallow: /checkout",
     "Disallow: /confirm",
+    "Disallow: /pay/",
     "Disallow: /account",
     "Disallow: /wishlist",
     "Disallow: /track",
@@ -182,6 +184,10 @@ app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 // been released should not then be chased as an abandoned cart.
 async function cron(env) {
   try { await releaseExpiredOrders(env); } catch (e) { console.error("payment sweep failed", e); }
+  // Then the people: shoppers whose deadline is near, and staff with a transfer
+  // they haven't confirmed (worker/transfers.js).
+  try { await remindUnpaid(env); } catch (e) { console.error("payment reminders failed", e); }
+  try { await nudgeStaff(env); } catch (e) { console.error("staff payment nudge failed", e); }
   // Stock next, and before the outbox drains: a shelf that crossed its low-stock
   // line in the last quarter hour should leave the building on this run, not the
   // next one.

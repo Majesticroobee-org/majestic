@@ -73,7 +73,7 @@ function PaymentsPanel({ pay, origin, ctx, reload }) {
     unknown: { label: "Check key", tone: "bad", note: "The saved key isn\u2019t a Squad secret key \u2014 live keys start sk_, sandbox keys sandbox_sk_. Card payments will fail until it\u2019s replaced." },
   };
   const m = modes[pay ? pay.gateway.mode : "off"];
-  const rowTone = (s) => ({ success: "good", initialized: "mute", failed: "bad", mismatch: "bad", expired: "warn" }[s] || "mute");
+  const rowTone = (s) => ({ success: "good", initialized: "mute", failed: "bad", mismatch: "bad", expired: "warn", claimed: "warn", part_paid: "warn", not_found: "bad", resolved: "good" }[s] || "mute");
   return (
     <div style={{ ...card, padding: 22 }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap" }}>

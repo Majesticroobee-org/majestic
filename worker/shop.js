@@ -13,10 +13,13 @@ import { loadDeliveryAreas } from "./delivery.js";
 import { localRate, pickArea } from "../src/lib/delivery.js";
 import { previewOf, plain, readingMinutes } from "../src/lib/blog.js";
 import { emitEvent } from "./events.js";
+import { emailConfig } from "./email.js";
 import { cleanAttribution } from "./attribution.js";
 import { sendMetaPurchase } from "./meta.js";
 import { edgeCached } from "./edge-cache.js";
-import { cardEnabled, initializePayment, verifyPayment, handleWebhook, resumePayment, CARD_LABEL, TRANSFER_HOLD_HOURS } from "./payments.js";
+import { bankAccount } from "../src/lib/bank.js";
+import { payState, payView, payTokenFor, newPayToken, claimTransfer, sendTransferDetails, dueLabel } from "./transfers.js";
+import { cardEnabled, initializePayment, verifyPayment, handleWebhook, resumePayment, CARD_LABEL, TRANSFER_HOLD_HOURS, isCardOrder } from "./payments.js";
 import { getReward, rewardRefusal, computeRewardDiscount, claimReward, releaseReward, freeItemName } from "./rewards.js";
 
 export const shop = new Hono();
@@ -127,7 +130,7 @@ async function buildStore(c) {
   // offering a method the server will refuse is a dead end at the last step.
   const pay = {
     card: cardEnabled(c.env),
-    transfer: true,
+    transfer: !!bankAccount(settings),
     whatsapp: !!settings.contactPhone,
   };
 
@@ -191,8 +194,8 @@ async function buildStore(c) {
   ).all()).results.map((r) => ({ slug: r.slug, title: r.title }));
 
   // The ERP link's settings (its address, paths and field map) are the
-  // shop's plumbing, not the storefront's business.
-  const publicSettings = Object.fromEntries(Object.entries(settings).filter(([k]) => !/^erp/i.test(k)));
+  // shop's plumbing, not the storefront's business; nor are staff addresses.
+  const publicSettings = Object.fromEntries(Object.entries(settings).filter(([k]) => !/^erp/i.test(k) && k !== "paymentAlertEmails"));
   return c.json({ settings: publicSettings, locations, categories, collections, products, popup, pay, deals, dailyDeal, segments, brands, testimonials, blog, pages, homeBlocks, alsoViewed });
 }
 
@@ -682,9 +685,13 @@ function validateOrder({ customer, city, fulfill, pay, items, locations }) {
   if (!PAY_METHODS[pay]) return "Choose how you'd like to pay.";
   // The gateway keys a transaction to an email address — it is where the receipt
   // goes and how a charge is reconciled, so a card order can't proceed without
-  // one. The other methods are settled by a human and only need the phone.
+  // one. A WhatsApp order is settled in the chat and only needs the phone.
   const email = String(customer.email || "").trim();
-  if (pay === "card" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return "Enter a valid email address for your receipt.";
+  const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  if (pay === "card" && !emailOk) return "Enter a valid email address for your receipt.";
+  // A transfer is made after the shopper has left the page, so the account
+  // details, the deadline and the reminders have to have somewhere to go.
+  if (pay === "transfer" && !emailOk) return "Enter a valid email address. We'll send the account details and your payment deadline there.";
   return null;
 }
 
@@ -707,6 +714,9 @@ shop.post("/orders", async (c) => {
     return c.json({ error: "Card payment is unavailable right now — choose bank transfer or WhatsApp." }, 400);
 
   const settings = await getSettings(db);
+  // With no account to pay into, a transfer order could never be paid.
+  if (pay === "transfer" && !bankAccount(settings))
+    return c.json({ error: "Bank transfer is unavailable right now. Please choose another way to pay." }, 400);
   const collect = fulfill === "collect";
   // Where in the city it is going decides what the delivery costs, so a zoned
   // city refuses a delivery without an area rather than guessing one.
@@ -784,6 +794,7 @@ shop.post("/orders", async (c) => {
   for (const s of plan.shipments) for (const i of s.items) lineLocation.set(i.variantId, s.locationId);
 
   const no = await nextOrderNo(db);
+  const payToken = newPayToken();
 
   // Spend the reward *before* the order is written. The claim is a conditional
   // UPDATE, so when two checkouts race on one code the database picks the
@@ -803,9 +814,9 @@ shop.post("/orders", async (c) => {
       `INSERT INTO orders (no, customer, phone, email, city, address, delivery_area, delivery_zone, fulfilled_from, method, pay, pay_status, status,
         promo_code, reward_code, subtotal, discount, shipping, total, all_in_city, placed_at,
         src_source, src_medium, src_campaign, src_click, src_click_id, src_referrer, src_landing, src_fbc, src_fbp,
-        ad_consent, capi_ip, capi_ua)
+        ad_consent, capi_ip, capi_ua, pay_token)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'Processing', ?, ?, ?, ?, ?, ?, ?, datetime('now'),
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       no, customer.name.trim(), customer.phone.trim(), (customer.email || "").trim(), city,
       (customer.address || "").trim(),
@@ -820,7 +831,8 @@ shop.post("/orders", async (c) => {
       // Held only for the Conversions API — only with consent, only when it is
       // set up, and cleared once the event has gone.
       holdForMeta ? (c.req.header("cf-connecting-ip") || null) : null,
-      holdForMeta ? String(c.req.header("user-agent") || "").slice(0, 400) || null : null
+      holdForMeta ? String(c.req.header("user-agent") || "").slice(0, 400) || null : null,
+      payToken
     ),
   ];
   for (const s of plan.shipments) {
@@ -845,16 +857,18 @@ shop.post("/orders", async (c) => {
   }
   // The timeline a shopper reads. Each line says what has happened to their
   // order — not how the system decided it. Which store was chosen and why is
-  // the shop's business; the delivery date is theirs.
+  // the shop's business; the delivery date is theirs. Nothing is "Confirmed"
+  // until the money is: markPaid (worker/payments.js) ticks that step.
   const t = displayTime(now);
   const events = [
     ["Order placed", `${payLabels[pay]} — ${fmtNaira(total)}`, t, 1, 0, 1],
-    ["Confirmed", plan.shipments.length > 1 ? `Arriving in ${plan.shipments.length} deliveries` : "", t, 1, 1, 2],
-    ["Packed", "", null, 0, 0, 3],
+    ["Awaiting payment", "", null, 1, 1, 2],
+    ["Confirmed", plan.shipments.length > 1 ? `Arriving in ${plan.shipments.length} deliveries` : "", null, 0, 0, 3],
+    ["Packed", "", null, 0, 0, 4],
     [
       fulfill === "collect" ? "Ready to collect" : "On its way",
       fulfill === "collect" ? "Ready in about 3 hours — we'll text you" : plan.shipments.map((s) => s.eta).join(" · "),
-      null, 0, 0, 4,
+      null, 0, 0, 5,
     ],
   ];
   for (const e of events) {
@@ -926,12 +940,15 @@ shop.post("/orders", async (c) => {
     parcels: plan.shipments.length,
     // "Sign-up gift: 2 free perfumes", when this order carries one.
     gift,
+    // The order's own payment page, /pay/<token>.
+    payToken,
   };
 
   // A transfer or WhatsApp order is the purchase, so Meta hears about it now; a
   // card order waits until Squad confirms the money (worker/payments.js).
   if (pay !== "card") {
     if (holdForMeta) c.executionCtx.waitUntil(sendMetaPurchase(c.env, no));
+    c.executionCtx.waitUntil(sendTransferDetails(c.env, no, new URL(c.req.url).origin));
     return c.json({ order });
   }
 
@@ -953,6 +970,40 @@ shop.post("/orders", async (c) => {
     return c.json({ error: init.error }, 502);
   }
   return c.json({ order, payUrl: init.url });
+});
+
+// ---- The payment page, /pay/<token> ----
+//
+// The token is 160 random bits that only the buyer is given, so holding it is
+// the proof, and there is nothing to sign in to or type. See worker/transfers.js.
+const orderByToken = async (c) => {
+  const token = String(c.req.param("token") || "");
+  return /^[0-9a-f]{40}$/.test(token) ? c.env.DB.prepare("SELECT * FROM orders WHERE pay_token=?").bind(token).first() : null;
+};
+const viewOf = async (c, order) => payView(order, await getSettings(c.env.DB), { card: cardEnabled(c.env), email: emailConfig(c.env).connected });
+const NO_ORDER = "We couldn't find that order. Check that you opened the full link from your email.";
+
+shop.get("/pay/:token", async (c) => {
+  const order = await orderByToken(c);
+  if (!order) return c.json({ error: NO_ORDER }, 404);
+  return c.json({ order: await viewOf(c, order) }, 200, { "cache-control": "no-store" });
+});
+
+shop.post("/pay/:token/claim", async (c) => {
+  const order = await orderByToken(c);
+  if (!order) return c.json({ error: NO_ORDER }, 404);
+  const { name } = await c.req.json().catch(() => ({}));
+  const r = await claimTransfer(c.env, order, { name });
+  if (r.error) return c.json({ error: r.error }, r.status || 400);
+  return c.json({ order: await viewOf(c, await orderByToken(c)) });
+});
+
+shop.post("/pay/:token/card", async (c) => {
+  const order = await orderByToken(c);
+  if (!order) return c.json({ error: NO_ORDER }, 404);
+  const r = await resumePayment(c.env, order, new URL(c.req.url).origin);
+  if (r.error) return c.json({ error: r.error }, 400);
+  return c.json({ payUrl: r.url });
 });
 
 // Pay for an order that was placed but never settled — the card was declined,
@@ -1005,7 +1056,7 @@ shop.get("/orders/track", async (c) => {
   const parcels = (await db.prepare(
     `SELECT s.location_id, s.ship_ngn, s.eta FROM order_shipments s WHERE s.order_no=? ORDER BY s.sort, s.id`
   ).bind(no).all()).results;
-  const unpaid = order.pay_status === "pending" || order.pay_status === "failed";
+  const state = payState(order);
   // A reward this order earned. It exists only once the order is paid for, so
   // the tracking page is where a bank-transfer customer finds theirs — the
   // confirmation screen came and went before the money landed.
@@ -1016,12 +1067,18 @@ shop.get("/orders/track", async (c) => {
   return c.json({
     no: order.no,
     reward: earned ? { code: earned.code, desc: earned.descr, expiresAt: earned.expires_at || "" } : null,
-    status: unpaid && order.status === "Processing" ? "Awaiting payment" : order.status,
+    status: state === "claimed" ? "Checking your transfer" : state === "awaiting" && order.status === "Processing" ? "Awaiting payment" : order.status,
+    // Until it is paid, the way to its payment page — given only here, where
+    // the contact has just been proved.
+    payToken: state === "paid" ? "" : await payTokenFor(db, order),
+    payState: state,
+    payKey: isCardOrder(order) ? "card" : "transfer",
+    payBy: state === "awaiting" ? dueLabel(order.pay_expires_at) : "",
     placed: displayDate(new Date(order.placed_at.replace(" ", "T") + "Z")),
     total: order.total,
     // Whether this order can still be paid for online, so the tracking page can
     // offer the button instead of leaving the shopper stranded.
-    payable: unpaid && order.status !== "Cancelled",
+    payable: state === "awaiting",
     eta: [...new Set(parcels.map((p) => p.eta).filter(Boolean))].join(" · "),
     parcels: parcels.length,
     steps: events.map((e) => ({ step: e.step, detail: e.detail, time: e.at || "", done: !!e.done, current: !!e.current })),

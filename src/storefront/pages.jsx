@@ -1185,7 +1185,7 @@ export function CheckoutPage({ ctx }) {
   // it is a dead end at the last step.
   const payDefs = [
     { id: "card", label: "Card, transfer or USSD", note: "Pay securely with Squad" },
-    { id: "transfer", label: "Bank transfer", note: "Held for 48 hours" },
+    { id: "transfer", label: "Bank transfer", note: "We show you our account next. Pay within 48 hours" },
     { id: "whatsapp", label: "WhatsApp", note: "Finish with us in chat" },
   ].filter((p) => ctx.payMethods[p.id]);
 
@@ -1247,9 +1247,9 @@ export function CheckoutPage({ ctx }) {
               <Input label="Full name" value={co.name} onChange={(e) => setCo({ ...co, name: e.target.value })} autoComplete="name" />
               <Input label="Phone" type="tel" value={co.phone} onChange={(e) => setCo({ ...co, phone: e.target.value })} autoComplete="tel" />
               <Input
-                label={co.pay === "card" ? "Email" : "Email (optional)"}
+                label={co.pay === "whatsapp" ? "Email (optional)" : "Email"}
                 type="email" value={co.email} onChange={(e) => setCo({ ...co, email: e.target.value })}
-                autoComplete="email" hint="Your receipt goes here"
+                autoComplete="email" hint={co.pay === "transfer" ? "We send the account details and your deadline here" : "Your receipt goes here"}
               />
             </div>
           </section>
@@ -1280,9 +1280,10 @@ export function CheckoutPage({ ctx }) {
 export function ConfirmPage({ ctx }) {
   const p = ctx.placed;
   if (!p) return <HomePage ctx={ctx} />;
-  // A card order comes back from the gateway either settled or not. Anything
-  // else was placed to be paid for by hand and is simply confirmed.
-  const awaitingCard = p.payKey === "card" && p.paid === false;
+  // Only a card shopper back from the gateway lands here, and only an order the
+  // gateway says is paid is called confirmed. Every other way of paying goes to
+  // the order's payment page (pay.jsx).
+  const awaitingCard = p.paid !== true;
   const line = { display: "flex", justifyContent: "space-between", gap: 16, fontSize: 13.5, padding: "11px 0", borderTop: "1px solid var(--border-hairline)" };
   return (
     <main style={{ maxWidth: 560, margin: "0 auto", padding: `clamp(36px, 6vw, 64px) ${PAD}` }}>
@@ -1327,17 +1328,9 @@ export function ConfirmPage({ ctx }) {
       )}
 
       {awaitingCard && (
-        <div style={{ marginTop: 18 }}>
-          <Button variant="gold" size="lg" block onClick={() => ctx.payNow(p.no, ctx.co.email || ctx.co.phone)}>Pay now</Button>
-        </div>
-      )}
-
-      {p.payKey === "transfer" && (
-        <div style={{ marginTop: 18, background: "var(--mr-gold-200)", borderRadius: "var(--radius-md)", padding: "14px 18px", fontSize: 13.5, lineHeight: 1.7, color: "var(--mr-gold-600)" }}>
-          {ctx.settings.bankDetails
-            ? <>Transfer <strong>{p.totalLabel}</strong> to <strong>{ctx.settings.bankDetails}</strong>, using <strong>{p.no}</strong> as the reference.</>
-            : <>We'll send you the bank details shortly.</>}
-        </div>
+        <p style={{ fontSize: 13.5, lineHeight: 1.6, color: "var(--text-body)", textAlign: "center", margin: "18px 0 0" }}>
+          If money left your account, don&apos;t pay again: it can take a few minutes to reach us. Track the order to see where it stands, or to finish paying.
+        </p>
       )}
 
       {!ctx.cust && ctx.co.email && <AccountNudge ctx={ctx} />}
@@ -1351,7 +1344,7 @@ export function ConfirmPage({ ctx }) {
 
 // Turns the order just placed into a saved account in one step — the email is
 // already known, so all that's missing is a password.
-function AccountNudge({ ctx }) {
+export function AccountNudge({ ctx }) {
   const [pw, setPw] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1416,10 +1409,14 @@ export function TrackPage({ ctx }) {
             </div>
           )}
           {/* An order that was never paid for is a sale still waiting to happen
-              — offer the way to finish it rather than leaving it stranded. */}
-          {o.payable && (
+              — its payment page says how to finish it. A cancelled transfer
+              order gets there too: the money may have been sent. */}
+          {o.payToken && (o.payable || o.payState === "claimed" || o.payKey === "transfer") && (
             <div style={{ marginBottom: 22 }}>
-              <Button variant="gold" block onClick={() => ctx.payNow(o.no, track.contact)}>Pay {ctx.fmt(o.total)} now</Button>
+              <Button variant={o.payable ? "gold" : "secondary"} block onClick={() => ctx.nav("pay", { payToken: o.payToken })}>
+                {o.payable ? "Complete your payment" : o.payState === "claimed" ? "See your payment" : "Already paid? Tell us"}
+              </Button>
+              {o.payBy && <div style={{ fontSize: 13, color: "var(--text-body)", textAlign: "center", marginTop: 10 }}>Pay by {o.payBy} to keep this order.</div>}
             </div>
           )}
           <div style={{ display: "flex", flexDirection: "column" }}>

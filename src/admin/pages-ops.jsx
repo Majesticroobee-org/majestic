@@ -19,6 +19,7 @@ const ORDER_STATUSES = ["Processing", "Packed", "In transit", "Ready for pickup"
 const orderTone = (st) => ({ "In transit": "mute", "Ready for pickup": "warn", Delivered: "good", Collected: "good", Cancelled: "bad" }[st] || "mute");
 
 export function Dashboard({ ctx }) {
+  const [statusErr, setStatusErr] = useState("");
   const o = ctx.overview;
   if (!o) return <main style={{ padding: "26px 28px" }}><span style={{ fontSize: 13, color: "var(--text-muted)" }}>Loading…</span></main>;
   const deltaTxt = (cur, prev, unit = "") => {
@@ -39,8 +40,10 @@ export function Dashboard({ ctx }) {
     try {
       await api.patch(`/api/admin/orders/${encodeURIComponent(no)}`, { status }, ctx.token);
       ctx.flash("Order " + no + " → " + status);
-      ctx.loadOverview();
-    } catch (e) { ctx.authFail(e); }
+      ctx.loadPayQueue();
+      setStatusErr("");
+    } catch (e) { ctx.authFail(e); setStatusErr(e.message); }
+    ctx.loadOverview();
   };
   const abandonedRows = o.abandoned
     .filter((a) => ctx.scope === "all" || a.city.toLowerCase() === ctx.scope)
@@ -48,6 +51,12 @@ export function Dashboard({ ctx }) {
     .concat(o.orders.map((or) => ({ name: or.customer, phone: or.phone, email: or.email, city: or.city, valueLabel: fmtN(or.total), when: or.placed, stage: "Order " + or.no, ok: true })));
   return (
     <main style={{ padding: "26px 28px 48px", display: "flex", flexDirection: "column", gap: 22 }}>
+      {ctx.openPay > 0 && (
+        <div role="status" style={{ ...card, background: "var(--mr-gold-200)", padding: "14px 18px", display: "flex", gap: 14, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", fontSize: 13.5, color: "var(--text-strong)" }}>
+          <span>{ctx.openPay === 1 ? "1 payment is" : `${ctx.openPay} payments are`} waiting for someone to check.</span>
+          <Button variant="primary" size="sm" onClick={() => ctx.setPage("payments")}>Open Payments</Button>
+        </div>
+      )}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 16 }}>
         {kpis.map((k) => (
           <div key={k.label} style={{ ...card, padding: "20px 22px" }}>
@@ -112,6 +121,7 @@ export function Dashboard({ ctx }) {
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "18px 22px" }}>
           <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-strong)" }}>Recent orders</div>
         </div>
+        {statusErr && <div role="alert" style={{ padding: "0 22px 16px", fontSize: 13, lineHeight: 1.6, color: "#a03d61" }}>{statusErr}</div>}
         <div style={{ overflowX: "auto" }}>
           <div style={{ minWidth: 860, display: "grid", gridTemplateColumns: "110px 1.4fr 1fr 1.2fr 100px 150px", fontSize: 12.5 }}>
             <div style={{ ...th, paddingLeft: 22 }}>ORDER</div>
